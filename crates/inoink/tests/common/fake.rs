@@ -25,6 +25,7 @@ pub struct SArt {
     pub progress: Option<serde_json::Value>,
     /// The `starred` timestamp served for a starred article (seconds; 0 omits it).
     pub starred_at: i64,
+    pub saved_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -41,6 +42,8 @@ pub enum Kind {
     /// Apply the request on the server, then lose the response.
     LostResponse,
     Status(u16),
+    /// Apply the request but substitute the successful response body.
+    ResponseBody(String),
     Hook(Box<dyn FnMut(&mut State) + Send>),
     /// Return a continuation token that never changes.
     LoopToken,
@@ -76,6 +79,7 @@ pub struct Fake {
 
 fn zone_of(path: &str) -> usize {
     if [
+        "/save-web-page",
         "/edit-tag",
         "/mark-all-as-read",
         "/subscription/quickadd",
@@ -132,6 +136,7 @@ impl Fake {
                 annotations: vec![],
                 progress: None,
                 starred_at: 0,
+                saved_url: None,
             },
         );
     }
@@ -176,6 +181,9 @@ fn items_json(arts: &[SArt], subs: &[SSub], with_annotations: bool, with_progres
             if a.starred {
                 cats.push("user/42/state/com.google/starred".into());
             }
+            if a.saved_url.is_some() {
+                cats.push("user/42/state/com.google/saved-web-pages".into());
+            }
             for l in &a.labels {
                 cats.push(format!("user/42/label/{l}"));
             }
@@ -192,7 +200,7 @@ fn items_json(arts: &[SArt], subs: &[SSub], with_annotations: bool, with_progres
                 "categories": cats,
                 "title": a.title,
                 "published": a.ts / 1_000_000,
-                "canonical": [{"href": format!("https://blog.example/post/{}", a.id)}],
+                "canonical": [{"href": a.saved_url.clone().unwrap_or_else(|| format!("https://blog.example/post/{}", a.id))}],
                 "summary": {"direction": "ltr", "content": a.html},
                 "author": "Au",
                 "origin": {"streamId": a.feed, "title": "Blog", "htmlUrl": "https://blog.example/"}
@@ -243,6 +251,7 @@ impl Transport for Fake {
 
         // Fault injection.
         let mut lost = false;
+        let mut response_body = None;
         let mut idx = None;
         for (i, f) in st.faults.iter().enumerate() {
             if f.times > 0 && path.contains(&f.path) {
@@ -260,6 +269,7 @@ impl Transport for Fake {
                     Kind::Offline => return Err(Error::Offline),
                     Kind::Status(s) => return Ok(HttpResponse { status: *s, headers: vec![], body: b"".to_vec() }),
                     Kind::LostResponse => lost = true,
+                    Kind::ResponseBody(body) => response_body = Some(body.clone()),
                     Kind::LoopToken => loop_token = true,
                     Kind::Hook(_) => {
                         let mut k = std::mem::replace(&mut st.faults[i].kind, Kind::Offline);
@@ -318,6 +328,35 @@ impl Transport for Fake {
         let result: Result<HttpResponse> = (|| {
             match path.as_str() {
                 "/user-info" => ok(r#"{"userId":"42","userName":"T","userEmail":"t@example.org"}"#.into(), headers.clone()),
+                "/save-web-page" => {
+                    let url = qget("url").unwrap();
+                    // Deterministic fixture deduplication is not a claim about the real API.
+                    let id = if let Some(a) = st.arts.values().find(|a| a.saved_url.as_ref() == Some(&url)) {
+                        a.id
+                    } else {
+                        let id = st.arts.keys().next_back().copied().unwrap_or(0) + 1;
+                        st.arts.insert(
+                            id,
+                            SArt {
+                                id,
+                                ts: 1_700_000_000_000_000 + id as i64,
+                                title: "Saved page".into(),
+                                html: "<p>Saved page body</p>".into(),
+                                feed: "feed/saved-web-pages".into(),
+                                read: false,
+                                starred: true,
+                                archived: false,
+                                labels: BTreeSet::new(),
+                                annotations: vec![],
+                                progress: None,
+                                starred_at: 1_700_000_000,
+                                saved_url: Some(url),
+                            },
+                        );
+                        id
+                    };
+                    ok(format!("/article/{id:x}"), headers.clone())
+                }
                 "/edit-tag" => {
                     let a = body_form.iter().find(|(k, _)| k == "a").map(|(_, v)| v.clone());
                     let r = body_form.iter().find(|(k, _)| k == "r").map(|(_, v)| v.clone());
@@ -537,6 +576,11 @@ impl Transport for Fake {
         if lost {
             return Err(Error::UnknownOutcome("response lost".into()));
         }
-        result
+        result.map(|mut response| {
+            if let Some(body) = response_body {
+                response.body = body.into_bytes();
+            }
+            response
+        })
     }
 }

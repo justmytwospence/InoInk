@@ -591,19 +591,22 @@ fn a_second_request_while_the_first_opens_is_ignored() {
 }
 
 #[test]
-fn tapping_the_title_in_the_bar_goes_back() {
+fn tapping_the_title_or_its_padding_does_not_navigate() {
     let mut e = env();
     let mut reader = open(&mut e, &[4, 3], false, 4);
-    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Tap(plato_core::geom::Point::new(632, 840))));
-    let index = locate::<ArticleBar>(&reader).expect("bar");
-    let r = *reader.children()[index].rect();
+    drive(&mut reader, &mut e, Event::Toggle(ViewId::TopBottomBars));
+    let bar = reader.child(locate::<ArticleBar>(&reader).expect("bar"));
+    let r = *bar.rect();
+    let location = reader.location();
     sent(&e);
-    // Well right of the back arrow, on the title.
-    let tap = Event::Gesture(GestureEvent::Tap(plato_core::geom::Point::new(r.min.x + 3 * r.height() as i32, (r.min.y + r.max.y) / 2)));
-    let mut bus = VecDeque::new();
-    plato_core::view::handle_event(&mut reader, &tap, &e.tx, &mut bus, &mut RenderQueue::new(), &mut e.context);
-    // Like the back arrow, Back travels up to the app, which closes the reader.
-    assert!(bus.iter().any(|ev| matches!(ev, Event::Back)));
+    for x in [r.min.x, r.min.x + r.height() as i32 / 2, r.min.x + 3 * r.height() as i32] {
+        let tap = Event::Gesture(GestureEvent::Tap(Point::new(x, r.center().y)));
+        let mut bus = VecDeque::new();
+        assert!(plato_core::view::handle_event(&mut reader, &tap, &e.tx, &mut bus, &mut RenderQueue::new(), &mut e.context));
+        assert!(bus.is_empty() && sent(&e).is_empty());
+        assert_eq!(reader.location(), location);
+        assert!(locate::<ArticleBar>(&reader).is_some());
+    }
 }
 
 #[test]
@@ -928,23 +931,66 @@ fn comments_button_shows_count_and_article_return() {
 }
 
 #[test]
-fn article_bar_layout_with_comments() {
+fn article_bar_layout_and_actions_with_or_without_comments() {
+    use plato_core::view::{icon::Icon, label::Label};
+
     let mut e = env();
+    let pad = (16.0 * f32::from(plato_core::device::CURRENT_DEVICE.dpi) / 300.0).round() as i32;
     for width in [1264, 1680, 758] {
-        let bar_rect = Rectangle::new(Point::new(0, 10), Point::new(width, 131));
-        let side = bar_rect.height() as i32;
-        for count in [None, Some(0), Some(1), Some(42), Some(12345)] {
-            for current in [DocKind::Article, DocKind::Comments] {
-                let mut bar = ArticleBar::new(bar_rect, ArticleId(42), "Title".into(), false, Some((current, count)), &mut e.context);
-                let button = bar.children().last().unwrap().downcast_ref::<CommentsButton>().expect("button is last");
-                let aa = bar.children()[bar.children().len() - 2].rect();
-                assert_eq!(button.rect().max.x, aa.min.x);
-                assert!(button.rect().min.x >= side);
-                assert_eq!(bar.children()[1].rect().max.x, button.rect().min.x);
-                assert!(bar.children()[2].downcast_ref::<plato_core::view::icon::Icon>().is_some_and(|i| i.name == "bookmark"));
+        let bar_rect = Rectangle::new(Point::new(17, 10), Point::new(17 + width, 131));
+        for switch in [None, Some((DocKind::Article, None)), Some((DocKind::Article, Some(42))), Some((DocKind::Comments, Some(42)))] {
+            let mut bar = ArticleBar::new(bar_rect, ArticleId(42), "Title".into(), false, switch, &mut e.context);
+            let mut labels = bar.children().iter().filter_map(|c| c.downcast_ref::<Label>()).collect::<Vec<_>>();
+            labels.sort_by_key(|c| c.rect().min.x);
+            let [title, aa] = labels.as_slice() else { panic!("title and Aa") };
+            assert_eq!(title.rect().min.x, bar_rect.min.x + pad);
+            let comments_action = if let Some((current, _)) = switch {
+                let button = bar.child(locate::<CommentsButton>(&bar).expect("comments button"));
+                assert_eq!(title.rect().max.x, button.rect().min.x);
+                assert_eq!(button.rect().max.x, aa.rect().min.x);
+                let other = if current == DocKind::Article { DocKind::Comments } else { DocKind::Article };
+                Some((button.rect().center(), other))
+            } else {
+                assert_eq!(title.rect().max.x, aa.rect().min.x);
+                assert!(locate::<CommentsButton>(&bar).is_none());
+                None
+            };
+            let icons = bar.children().iter().filter_map(|c| c.downcast_ref::<Icon>()).collect::<Vec<_>>();
+            assert_eq!(icons.len(), 3, "no top Back icon");
+            let icon = |name| icons.iter().find(|i| i.name == name).expect("action icon");
+            let star = icon("bookmark");
+            let star_id = star.id();
+            let star_rect = *star.rect();
+            let aa = aa.rect().center();
+            let archive = icon("archive").rect().center();
+            let more = *icon("more").rect();
+            let mut rendered = Vec::new();
+            for starred in [true, false] {
                 let mut rq = RenderQueue::new();
-                bar.set_starred(true, &mut rq);
-                assert!(bar.children()[2].downcast_ref::<plato_core::view::icon::Icon>().is_some_and(|i| i.name == "bookmark-filled"));
+                bar.set_starred(starred, &mut rq);
+                let star = bar.children().iter().find(|c| c.id() == star_id).unwrap().downcast_ref::<Icon>().unwrap();
+                assert_eq!(star.name, if starred { "bookmark-filled" } else { "bookmark" });
+                assert_eq!(rq.values().flatten().copied().collect::<Vec<_>>(), [(Some(star_id), star_rect)]);
+                let mut fb = Pixmap::new(bar_rect.max.x as u32, bar_rect.max.y as u32, 1);
+                star.render(&mut fb, star_rect, &mut e.context.fonts);
+                rendered.push(fb.data.into_iter().filter(|&value| value < 128).count());
+                rq.clear();
+                bar.set_starred(starred, &mut rq);
+                assert!(rq.is_empty());
+            }
+            assert!(rendered[0] > rendered[1] && rendered[1] > 0, "filled and outline bookmark ink");
+            let mut tap = |point| {
+                let mut bus = VecDeque::new();
+                assert!(plato_core::view::handle_event(&mut bar, &Event::Gesture(Gest::Tap(point)), &e.tx, &mut bus, &mut RenderQueue::new(), &mut e.context));
+                assert_eq!(bus.len(), 1);
+                bus.pop_front().unwrap()
+            };
+            assert!(matches!(tap(aa), Event::Toggle(ViewId::TextPanel)));
+            assert!(matches!(tap(star_rect.center()), Event::ArticleAction(ArticleId(42), ArticleAction::ToggleStar)));
+            assert!(matches!(tap(archive), Event::ArticleAction(ArticleId(42), ArticleAction::Archive)));
+            assert!(matches!(tap(more.center()), Event::ToggleNear(ViewId::ArticleMenu, rect) if rect == more));
+            if let Some((point, other)) = comments_action {
+                assert!(matches!(tap(point), Event::ShowDocument(ArticleId(42), kind) if kind == other));
             }
         }
     }
@@ -1290,41 +1336,64 @@ fn continuing_from_the_last_article_returns_to_the_list() {
     assert!(sent(&e).iter().any(|ev| matches!(ev, Event::Back)));
 }
 
-fn footer_rect(reader: &Reader) -> Rectangle {
-    let i = locate_by_id(reader, ViewId::ArticleFooter).expect("footer");
-    *reader.children()[i].rect()
+fn footer_chevrons(reader: &Reader, e: &mut Env) -> [(Rectangle, u8); 2] {
+    use plato_core::device::CURRENT_DEVICE;
+    use plato_core::view::inoink::navigation_footer::{footer_rect, FooterSlots};
+
+    let row = footer_rect(*reader.rect(), CURRENT_DEVICE.dpi);
+    let slots = FooterSlots::new(row, true);
+    let footer = reader.child(locate_by_id(reader, ViewId::ArticleFooter).expect("footer"));
+    let mut fb = Pixmap::new(reader.rect().width(), reader.rect().height(), 1);
+    footer.render(&mut fb, *footer.rect(), &mut e.context.fonts);
+    [slots.previous.unwrap(), slots.next.unwrap()].map(|cell| {
+        let fb = &fb;
+        let darkest = (cell.min.y..cell.max.y).flat_map(|y|
+            (cell.min.x..cell.max.x).map(move |x| fb.get_pixel(x as u32, y as u32).gray()))
+            .min().unwrap();
+        (cell, darkest)
+    })
 }
 
 #[test]
-fn the_footer_chevrons_open_the_neighbours() {
+fn the_footer_chevrons_are_black_and_open_the_neighbours() {
+    use plato_core::color::BLACK;
+
     let mut e = env();
     let mut reader = open(&mut e, &[4, 3, 2], false, 3);
-    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Tap(Point::new(632, 840))));
-    let r = footer_rect(&reader);
-    let y = (r.min.y + r.max.y) / 2;
+    let middle = reader.rect().center();
+    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Tap(middle)));
+    let [(previous, previous_ink), (next, next_ink)] = footer_chevrons(&reader, &mut e);
+    assert_eq!([previous_ink, next_ink], [BLACK.gray(); 2]);
     sent(&e);
-    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Tap(Point::new(r.max.x - 30, y))));
+    drive(&mut reader, &mut e, tap_rect(next));
     assert_eq!(opens(&sent(&e)), vec![ArticleId(2)]);
     // A second request while the first opens is ignored, so the other side gets a fresh reader.
     let mut e = env();
     let mut reader = open(&mut e, &[4, 3, 2], false, 3);
-    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Tap(Point::new(632, 840))));
+    let middle = reader.rect().center();
+    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Tap(middle)));
     sent(&e);
-    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Tap(Point::new(r.min.x + 30, y))));
+    drive(&mut reader, &mut e, tap_rect(previous));
     assert_eq!(opens(&sent(&e)), vec![ArticleId(4)]);
 }
 
 #[test]
-fn the_footer_has_no_chevron_without_a_neighbour() {
+fn the_footer_chevrons_are_gray_and_inert_without_neighbours() {
+    use plato_core::color::GRAY07;
+
     let mut e = env();
     let mut reader = open(&mut e, &[4], false, 4);
-    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Tap(Point::new(632, 840))));
-    let r = footer_rect(&reader);
-    let y = (r.min.y + r.max.y) / 2;
+    let middle = reader.rect().center();
+    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Tap(middle)));
+    let chevrons = footer_chevrons(&reader, &mut e);
+    let location = reader.location();
     sent(&e);
-    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Tap(Point::new(r.max.x - 30, y))));
-    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Tap(Point::new(r.min.x + 30, y))));
-    assert!(opens(&sent(&e)).is_empty());
+    for (cell, ink) in chevrons {
+        assert_eq!(ink, GRAY07.gray(), "disabled chevron is visible in grey");
+        drive(&mut reader, &mut e, tap_rect(cell));
+    }
+    assert!(sent(&e).is_empty());
+    assert_eq!(reader.location(), location);
 }
 
 #[test]
@@ -1544,6 +1613,119 @@ fn remove_from_archive_asks_then_applies_and_undoes() {
     assert!(!st.effective(ArticleId(1), &Membership::Archived).unwrap() && !st.effective(ArticleId(1), &Membership::Starred).unwrap());
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::UndoDone)));
     assert!(e.context.inoink.store().unwrap().effective(ArticleId(1), &Membership::Archived).unwrap());
+}
+
+fn tap_home(home: &mut InoInkHome, e: &mut Env, rect: Rectangle) {
+    let mut bus = VecDeque::new();
+    let mut rq = RenderQueue::new();
+    plato_core::view::handle_event(home, &tap_rect(rect), &e.tx, &mut bus, &mut rq, &mut e.context);
+    assert!(bus.is_empty(), "Home should handle its children's events");
+}
+
+fn home_footer_slots(home: &InoInkHome) -> plato_core::view::inoink::navigation_footer::FooterSlots {
+    plato_core::view::inoink::navigation_footer::FooterSlots::new(*home.children()[6].rect(), true)
+}
+
+#[test]
+fn home_footer_back_is_contextual_and_search_precedes_collection() {
+    let mut e = env();
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let back = home_footer_slots(&home).back;
+    tap_home(&mut home, &mut e, back);
+    assert!(locate_by_id(&home, ViewId::PromptDialog).is_none(), "root back is blank");
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Folder("X".into())))));
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert!(e.context.inoink.show_categories);
+    tap_home(&mut home, &mut e, back);
+    assert!(e.context.inoink.show_categories, "picker back is blank");
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Folder("X".into())))));
+    // Open search from root, then search results retain their own contextual Back.
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::All))));
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert!(locate_by_id(&home, ViewId::PromptDialog).is_some());
+    send(&mut home, &mut e, Event::Submit(ViewId::PromptInput, "Article 1".into()));
+    assert_eq!(rows(&home), vec![1]);
+    tap_home(&mut home, &mut e, back);
+    assert_eq!(rows(&home), vec![4, 3, 2, 1]);
+    for collection in [Collection::Folder("X".into()), Collection::Archived] {
+        send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(collection))));
+        let tab = e.context.inoink.tab;
+        tap_home(&mut home, &mut e, back);
+        assert!(e.context.inoink.show_categories);
+        assert_eq!(e.context.inoink.tab, tab);
+    }
+}
+
+#[test]
+fn home_footer_back_respects_prompt_and_menu_precedence() {
+    let mut e = env();
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Folder("X".into())))));
+    let back = home_footer_slots(&home).back;
+    let show = *home.children()[6].children()[3].rect();
+    tap_home(&mut home, &mut e, show);
+    assert!(locate_by_id(&home, ViewId::FilterMenu).is_some());
+    let menu = home.children()[locate_by_id(&home, ViewId::FilterMenu).unwrap()].rect();
+    assert!(menu.max.y <= home.children()[7].rect().min.y);
+    tap_home(&mut home, &mut e, back);
+    assert!(locate_by_id(&home, ViewId::FilterMenu).is_none());
+    assert!(!e.context.inoink.show_categories, "first tap only dismisses menu");
+    tap_home(&mut home, &mut e, back);
+    assert!(e.context.inoink.show_categories);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Folder("X".into())))));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Subscribe)));
+    assert!(locate_by_id(&home, ViewId::PromptDialog).is_some());
+    tap_home(&mut home, &mut e, back);
+    assert!(locate_by_id(&home, ViewId::PromptDialog).is_some(), "prompt consumes outside taps");
+    assert!(!e.context.inoink.show_categories, "prompt prevents collection navigation");
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert!(locate_by_id(&home, ViewId::PromptDialog).is_none());
+}
+
+#[test]
+fn home_footer_paired_arrows_page_in_both_directions() {
+    let mut e = env();
+    for id in 100u64..140 {
+        e.context.inoink.store_mut().unwrap().upsert_article(&rec(id, id as i64 * 1_000_000, false), 0).unwrap();
+    }
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let slots = home_footer_slots(&home);
+    tap_home(&mut home, &mut e, slots.previous.unwrap());
+    assert_eq!(home.page_status().0, 1);
+    tap_home(&mut home, &mut e, slots.next.unwrap());
+    assert_eq!(home.page_status().0, 2);
+    tap_home(&mut home, &mut e, slots.previous.unwrap());
+    assert_eq!(home.page_status().0, 1);
+}
+
+#[test]
+fn home_footer_slots_and_selection_remain_disjoint() {
+    let mut e = env();
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let slots = home_footer_slots(&home);
+    let footer = &home.children()[6];
+    let cells: Vec<_> = footer.children().iter().map(|c| *c.rect()).collect();
+    assert_eq!(cells.len(), 7); // back, two arrows, three menus, count
+    for (i, a) in cells.iter().enumerate() {
+        for b in &cells[i + 1..] { assert!(!a.overlaps(b)); }
+    }
+    assert_eq!(cells[0], slots.back);
+    assert_eq!(cells[1], slots.previous.unwrap());
+    assert_eq!(cells[2], slots.next.unwrap());
+    for (index, menu) in [(3, ViewId::FilterMenu), (4, ViewId::GroupMenu), (5, ViewId::SortMenu)] {
+        tap_home(&mut home, &mut e, cells[index]);
+        assert!(locate_by_id(&home, menu).is_some());
+        send(&mut home, &mut e, Event::Close(menu));
+    }
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Select(SelectPreset::One(ArticleId(4))))));
+    assert!(home.selected_articles().is_some());
+    assert_eq!(home.children()[6].children().len(), 7, "five actions and edge arrows");
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert!(home.selected_articles().is_none(), "top Close leaves selection");
 }
 
 #[test]

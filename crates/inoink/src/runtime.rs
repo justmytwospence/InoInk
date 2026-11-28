@@ -11,6 +11,7 @@
 //! back when the sync ends ([`WifiPolicy::TurnOn`]). After [`MAX_FAILURES`] failed syncs in a row
 //! the worker stops starting syncs on its own until the device wakes or the user asks for one.
 
+use crate::api::Priority;
 use crate::error::Result;
 use crate::model::*;
 use crate::store::Store;
@@ -99,8 +100,6 @@ pub enum Command {
     RetryImage(ArticleId, String),
     ExtractOriginal(ArticleId),
     RefreshComments(ArticleId),
-    /// Fetch a linked page and prepare its reading view.
-    FetchPage(String),
     Lifecycle(Lifecycle),
     /// The Wi-Fi setting changed.
     SetWifiPolicy(WifiPolicy),
@@ -144,8 +143,6 @@ pub enum Update {
     CacheFailed(ArticleId, String),
     Extracted(ArticleId, std::result::Result<DownloadState, String>),
     CommentsRefreshed(ArticleId, std::result::Result<u32, String>),
-    /// A linked page is ready (the file) or cannot be shown (why).
-    PageReady(String, std::result::Result<std::path::PathBuf, String>),
     /// The worker stopped touching the database (USB) or the network (suspend).
     Quiesced,
     /// Accounts changed outside the worker (the Kobo's setup page): reload them once per id; the
@@ -197,10 +194,15 @@ impl Handle {
         rx.recv_timeout(deadline).is_ok()
     }
 
-    /// Stops the worker and waits for it.
-    pub fn shutdown(mut self) {
+    /// Requests shutdown without waiting for an in-flight request.
+    pub fn request_shutdown(&self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.submit(Command::Shutdown);
+    }
+
+    /// Stops the worker and waits for it.
+    pub fn shutdown(mut self) {
+        self.request_shutdown();
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -497,12 +499,6 @@ impl Worker {
                     self.send(Update::CommentsRefreshed(id, r));
                 }
             }
-            Command::FetchPage(url) => {
-                if !self.usb {
-                    let r = self.engine.fetch_page(&url).unwrap_or_else(|e| Err(e.to_string()));
-                    self.send(Update::PageReady(url, r));
-                }
-            }
             Command::Lifecycle(l) => self.lifecycle(l),
             Command::Quiesce(reply) => {
                 let _ = self.engine.store.checkpoint();
@@ -617,13 +613,35 @@ pub fn start(engine: SyncEngine, account: &str, reopen: Reopen, updates: Sender<
 }
 
 /// Starts the worker thread. `reopen` must open the same database the engine's store uses.
-pub fn start_with(mut engine: SyncEngine, account: &str, reopen: Reopen, updates: Sender<Update>, opts: Options) -> Handle {
+pub fn start_with(engine: SyncEngine, account: &str, reopen: Reopen, updates: Sender<Update>, opts: Options) -> Handle {
+    start_with_predecessor(engine, account, reopen, updates, opts, None)
+}
+
+/// Starts a worker after its predecessor has stopped, without blocking the caller.
+pub fn start_with_predecessor(
+    mut engine: SyncEngine,
+    account: &str,
+    reopen: Reopen,
+    updates: Sender<Update>,
+    opts: Options,
+    previous: Option<Handle>,
+) -> Handle {
+    if let Some(previous) = &previous {
+        previous.request_shutdown();
+    }
     let (tx, rx): (Sender<Command>, Receiver<Command>) = channel();
     let cancel = engine.cancel.clone();
     let account = account.to_string();
     let join = std::thread::Builder::new()
         .name("inoink-sync".into())
         .spawn(move || {
+            if let Some(previous) = previous {
+                previous.shutdown();
+                if engine.api(Priority::Background).reload_tokens().is_err() {
+                    let _ = updates.send(Update::Status(SyncStatus::NeedsSignIn));
+                    return;
+                }
+            }
             let _ = engine.recover();
             let online = opts.online;
             let mut w = Worker {

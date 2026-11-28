@@ -34,6 +34,33 @@ Requirements on the computer: Docker, `curl`, `jq`. `scripts/build-inoink.sh --t
 builds the emulator; `scripts/build-inoink.sh --run-emulator --data target/inoink-fixtures`
 replays a scripted tour and writes screenshots to `target/inoink-emulator-shots`.
 
+## Persistent live development profile
+
+`scripts/preview-macos.sh` defaults to a live profile that syncs reading, saves, subscriptions and
+other changes to your real Inoreader account; `--live` is an alias. Sync consumes the application's
+API allowance.
+
+On first use, open **Settings > Accounts > Set up from a phone...** in the preview and open the
+setup address in a browser on this Mac or another device. Use your Inoreader application's
+read-and-write details and complete consent once. The separate read-only snapshot authorization
+cannot be used for this. No completed sign-in is asserted here.
+
+The default profile is `.dev/simulator` in this checkout, protected by `.gitignore`; an absolute
+`INOINK_DEV_DIR` selects another private profile outside Git checkouts. Only this reserved local
+profile is allowed inside the checkout, and `.dev` must not be a symlink. The launcher verifies
+that `.gitignore` protects its credentials and resolves its
+physical path so aliases share a lock, refuses `.run.lock` path components and symlinked profile
+data, and prevents sample resets from deleting live profile data. It retains the database,
+settings, screenshots and refreshed tokens across launches, rebuilds, branch changes and deletion of `target`. Credentials
+are plaintext local files; protect your Mac account and backups. Sign out intentionally through
+Settings > Accounts. The launcher does not automatically sign back in.
+
+If no durable profile exists, the launcher copies an existing `target/macos-preview/live` profile
+and retains the original as `target/macos-preview/live.migrated`. That backup may contain plaintext
+credentials; protect it too. An existing durable profile is not overwritten or merged with the
+legacy profile. The former external default is not automatically migrated; authorize the new local
+profile separately. The read-only snapshot remains separate and is never promoted to live.
+
 ## Real-article desktop sandbox
 
 On an Apple Silicon Mac, `scripts/preview-macos.sh --inoreader` opens a local, offline preview
@@ -61,13 +88,7 @@ The sandbox database, cached articles, settings and screenshots live in
 `target/macos-preview/inoreader/state`. After confirming no preview or download is running, you
 can remove `target/macos-preview/inoreader` to discard both snapshot and preview authorization.
 
-`scripts/preview-macos.sh --live` instead runs the preview against your real account, syncing like
-the Kobo: reading, starring and marking read reach Inoreader. On first use it signs in with
-`inoink-cli authorize` (app ID and redirect URI from `INOINK_CLIENT_ID` / `INOINK_REDIRECT_URI` or a
-prompt, the secret hidden) and keeps everything in `target/macos-preview/live`. Syncing counts
-against the app registration's daily request allowance, so register a separate app for the preview
-to leave the Kobo's untouched. Remove that directory to sign out.
-Do not delete the auth directory while a refresh is in progress.
+Do not delete the snapshot auth directory while a refresh is in progress.
 
 ## Development and releases
 
@@ -151,6 +172,31 @@ can read `credentials.json`, `share.json` and a waiting `accounts.json`. Earlier
 the transfer to a key kept on the same drive, which protected nothing; that is gone, and files left
 by an older `inoink-cli` (`*.age`) are deleted with a message. Use a dedicated application
 registration and Karakeep key you can revoke.
+
+## Linked pages and feeds
+
+The linked-page reader is in development. Tap a link to open a single lightweight reader: a
+loading screen offers Back to cancel, and Back returns to the previous reader at its position. If loading
+fails, the error stays open with Retry and a QR code for opening the URL on another device. Reading
+public pages requires network access but not an Inoreader login. Fetches allow only public HTTPS
+addresses, including redirects; there is no JavaScript, cookie jar or website sign-in. A page that
+cannot be extracted may need JavaScript or a sign-in, but the reader cannot diagnose the cause.
+Offline sample and snapshot previews do not fetch links.
+
+The reader preserves headings, lists, captions, simple tables and images where possible. Tables
+with row or column spans are reduced to text rows, and missing, SVG or over-limit linked-page
+images fall back to text. SVG images in downloaded articles remain supported. Page HTML and images are bounded and held in memory, not the article cache: Back history
+retains at most four web pages and 32 MiB of source HTML and assets, dropping the oldest web pages
+as needed while preserving the originating article or home. A linked page is temporary until
+explicitly saved, and reading it does not change article progress or feed membership.
+
+The URL-save implementation is in progress. Hold a link or use More on an opened page for
+**Save page to Read later** or **Subscribe to feed**. The latter queues a feed subscription, not
+a saved page. A save queues offline and sends when connected; a refusal is reported, and an
+uncertain result asks you to check Read later before trying again. A server acknowledgement does
+not mean that the page has already downloaded. Only the URL is sent, so
+Inoreader may not be able to retrieve pages requiring sign-in. The save endpoint has not been
+validated with the owner's account. See [API research](INOINK-API.md#research-saving-a-url-and-writing-progress).
 
 ## Accounts on the Kobo
 
@@ -320,7 +366,8 @@ entry. Highlights and notes made on the Kobo live only in its database: export t
   top bar (press it again to leave) or a headline's menu (Select). Tap a headline to tick it, hold one to
   tick everything from the last ticked headline on this page, and page as usual. The footer offers
   Read, Unread, Save, Unsave and Select (add this page, whole list, seen not saved, none, cancel);
-  the cross at the top left cancels. A change applies to exactly the ticked articles, and the
+  the cross at the top left cancels. Selection keeps its own footer and page arrows rather than
+  a bottom Back. A change applies to exactly the ticked articles, and the
   Undo reverts it.
 - The top bar keeps what you only read (clock, battery) on the left and every button on the right:
   search, select articles (check box), mark this list read (circled check mark; asks first, saved
@@ -356,12 +403,23 @@ entry. Highlights and notes made on the Kobo live only in its database: export t
 - The footer shows the page and how many there are ("2 / 7"; "+" when older articles can be
   loaded from Inoreader), and the page indicator sits just above it, under the headlines: one segment per page with the page shown
   dark (a short dark stretch on a line when there are too many pages for segments). Swipe or use the page
-  buttons to move between pages of a list. Inside a folder, **Feeds ▾** in the top bar opens a menu to switch between the
-  folder and its feeds; the arrow at the top left goes back to the list of views.
-- In an article, tap the left or right third of the page to turn pages and the middle for the bar:
-  the arrow and the article's title at the left (tap either to go back to the list), then Aa, Star,
-  Archive and More (link posts also get a comments icon before Aa), with a line below showing progress, time left and your place in the
-  list. Aa opens the text panel (text presets, font, size, line spacing, margins, alignment); its
+  paired arrows at the right of the footer to move between list pages. The bottom-left Back clears
+  an active search first, then returns a narrowed collection to its tab's list of views. At root
+  and in the view pickers its slot is blank; show, grouping or sort preferences alone do not make
+  a parent. Inside a folder, **Feeds ▾** in the top bar opens a menu to switch between the
+  folder and its feeds; the arrow at the top left also goes back to the list of views. An open menu
+  takes precedence: the first tap outside dismisses it, and a second tap can navigate.
+- In an article, tap the left or right third of the reading area to turn pages and the middle to
+  show or hide the top and bottom action bars together. The bars open hidden; the page-progress
+  strip stays visible. When shown, the bars temporarily cover content without changing the page
+  layout or pagination. This also applies to comments and loaded linked pages, not to Home,
+  image, or loading/error screens. On loading/error screens, Back stays at the bottom left.
+  The top bar shows the article title at the left, then Aa, Star, Archive and More (link posts
+  also get a comments icon before Aa). Tapping the title does nothing. The bottom
+  action row has Back at the left, time left and your place in the list in the middle, and paired
+  arrows at the right for adjacent articles. A missing neighbor has a gray, inert arrow. Comments
+  and linked pages have Back and status but no article arrows. Aa opens the text panel (text
+  presets, font, size, line spacing, margins, alignment); its
   settings apply to every article. While you drag the size, line spacing or margin slider the page
   above the panel follows (a quick, rougher e-ink update), and letting go redraws the screen
   cleanly; the word that began the page stays on it. The font menu lists Libertinus Serif (the
@@ -382,16 +440,18 @@ entry. Highlights and notes made on the Kobo live only in its database: export t
 - Return: after a jump (a footnote or a link to another part of the article, a heading chosen from
   Contents, or the Article | comments switch) a "Return to page 3" (or "Return to the article")
   button replaces the title in the top margin. Tap it to go back where you were; hold it to stay
-  and dismiss it. It also goes away when you page back to that page yourself.
+  and dismiss it. It also goes away when you page back to that page yourself. This in-document
+  Return is separate from the footer Back, which leaves the current screen.
 - Swipe left or right to turn pages. Paging past the last page opens the end-of-article popup: choose what happens to the article (Mark read by default; Archive, which moves it to the Inoreader Archive and leaves its read state alone, when it is saved, with Undo in the main menu, and preselected on a saved article if you chose it last time; or Keep unread), see the next article of the list, and tap Next article (or swipe on, or press forward) to open it, or tap Back to list. Swiping back, the back button or a tap outside closes the popup. Swipe up or hold the forward button
   for the next article of the list without the popup; swipe down or hold the back button for the previous one (swipe directions follow Settings >
   Page-turn buttons: Inverted swaps them; it reopens where you left it; paging back from the first page opens its last page). Changing
   articles never marks one read: use Archive or Mark read. After the last article of the list you are
-  back at the list. With the bar showing, ‹ and › at the ends of the footer open the previous and next articles. The article's title stays in the top margin of every page after the first. Straight quotes,
+  back at the list. When the action bars are shown, the footer's paired ‹ and › at the right open the previous and next articles, not pages.
+  The article's title stays in the top margin of every page after the first. Straight quotes,
   `--` and `...` in articles are set as curly quotes, dashes and ellipses, and lines are hyphenated
   in the article's language when InoInk can tell it (English otherwise). The previous and next articles download in
-  the background while you read. Settings > Previous and next titles > Always also names them beside
-  the progress line on every page.
+  the background while you read. Settings > Previous and next titles > Always also names them in
+  a reserved band above the progress strip when neighbors are available, even when the action bars are hidden.
 - Articles whose feed gives only a teaser (short text or a "Read more" link) are replaced by the full
   page when they are downloaded. InoInk learns which feeds do this; Manage > a feed > Full text sets
   Always or Never for one feed. Saving an article to Read later fetches its full page too, even from a
@@ -412,10 +472,9 @@ entry. Highlights and notes made on the Kobo live only in its database: export t
   `inoink-cli highlights --data /Volumes/KOBOeReader/.adds/inoink/data` prints them as Markdown
   (`--format html` as the same page; `--format json` gives Readwise's highlight fields; nothing is
   sent anywhere).
-- Links in an article: tap one for a reading view of the page (InoInk fetches it and extracts the
-  text, without images; https only, needs Wi-Fi). Hold one for a menu: Open in reading view, Show
-  QR code (scan it with a phone to open the page there), Send to Karakeep, Follow in Inoreader
-  (adds the site or feed to your subscriptions).
+- Links in an article: tap one for the linked-page reader described above. Hold one for Open in
+  reading view, Show QR code, Send to Karakeep, Save page to Read later or Subscribe to feed;
+  the opened page's More menu has the same actions except Open.
 - Items from Hacker News and Lobsters feeds are link posts: InoInk downloads the linked page and
   extracts its text itself (no credentials, not an Inoreader feature), and caches the thread from
   the site's public JSON. The bar shows a comments icon with the count (0 when there are none; just
@@ -427,9 +486,10 @@ entry. Highlights and notes made on the Kobo live only in its database: export t
   names the thread you are in (Thread 3 of 12). Ages are as of the last refresh (More > Refresh
   comments).
   Pages that cannot be extracted (paywalls, scripts, PDFs) fall back to the feed text with a note.
-- Tap an image to enlarge it. Pinch or spread two fingers, or use Zoom out, Fit and Zoom in at the
-  bottom, to zoom (up to 4x, less for very large images); drag to pan; double-tap to switch between
-  fitting the screen and 2x around the tap. Each image keeps its zoom and position until InoInk
+- Tap an image to enlarge it. The reserved bottom row has Back, −, Fit and +; the image fits in
+  the area above it. Pinch or spread two fingers, or use − and + to zoom (up to 4x, less for very
+  large images); drag to pan; double-tap to switch between fitting the image area and 2x around the
+  tap. Fit restores the fitted view. The top Back remains available too. Each image keeps its zoom and position until InoInk
   quits. A grey "Image unavailable - retry" line is a retryable placeholder.
 - Short messages appear one at a time, centred just below the top bar; a new one replaces the one showing. After **Archive** or a bulk change, the list updates without a message. **Main menu > Undo last change** restores the latest such change until it is replaced by another Archive or bulk change. There is no countdown; Undo is available for the current app session.
 - Main menu: Follow a feed, Settings (where the previous and next titles show, the

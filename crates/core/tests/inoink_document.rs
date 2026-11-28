@@ -29,6 +29,35 @@ fn resources_are_confined_to_the_document_root() {
     assert!(r.fetch("assets/missing.png").is_err());
 }
 
+#[test]
+fn memory_assets_render_without_a_file_and_missing_assets_do_not_fall_back_to_disk() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    repo_root();
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let path = dir.path().join("image.png");
+    let mut png = Vec::new();
+    image::RgbImage::from_pixel(40, 30, image::Rgb([0, 0, 0]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    std::fs::write(&path, &png).unwrap();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let dirname = dir.path().file_name().unwrap().to_str().unwrap();
+    let name = format!("{dirname}/{name}");
+    let html = xhtml(&format!("<p>Before</p><img src=\"{name}\"/><p>After</p>"));
+    let render = |assets| {
+        let mut doc = HtmlDocument::new_from_memory_with_assets(&html, Arc::new(assets));
+        doc.layout(1264, 1680, 11.0, 300);
+        let (images, _) = doc.images(Location::Exact(0)).unwrap();
+        let (pixmap, _) = doc.pixmap(Location::Exact(0), 1.0, 1).unwrap();
+        (images, pixmap)
+    };
+    let (present, _) = render(BTreeMap::from([(name.clone(), png)]));
+    let (missing, _) = render(BTreeMap::new());
+    assert_eq!(present.len(), 1);
+    assert!(missing.is_empty(), "missing memory asset must not be read from disk");
+}
+
 fn article_with_images(dir: &std::path::Path) -> PathBuf {
     std::fs::create_dir_all(dir.join("assets")).unwrap();
     let mut png = Vec::new();
@@ -87,6 +116,112 @@ fn text_offsets_resolve_after_font_size_and_rotation_changes() {
         assert!(at <= offset, "the page containing the offset starts at or before it ({at} <= {offset})");
         let (words, _) = doc.words(Location::Exact(at)).unwrap();
         assert!(!words.is_empty(), "the page has text");
+    }
+}
+
+#[test]
+fn footer_reader_keeps_its_source_anchor_and_renders_each_pages_last_line() {
+    use inoink::model::ArticleId;
+    use plato_core::battery::FakeBattery;
+    use plato_core::context::Context;
+    use plato_core::device::CURRENT_DEVICE;
+    use plato_core::font::Fonts;
+    use plato_core::framebuffer::Pixmap;
+    use plato_core::frontlight::LightLevels;
+    use plato_core::geom::{CycleDir, Rectangle};
+    use plato_core::input::FingerStatus;
+    use plato_core::settings::Settings;
+    use plato_core::view::common::locate_by_id;
+    use plato_core::view::inoink::actions::{DocKind, OpenArticle};
+    use plato_core::view::inoink::navigation_footer::footer_rect;
+    use plato_core::view::inoink::state::InoInk;
+    use plato_core::view::reader::Reader;
+    use plato_core::view::{Bus, Event, RenderQueue, SliderId, View, ViewId};
+
+    repo_root();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dense.html");
+    let body: String = (0..64).map(|i| format!(
+        "<p>Paragraph {i}: repeated prose fills each page with regular, measurable text lines.</p>"
+    )).collect();
+    std::fs::write(&path, xhtml(&body)).unwrap();
+    let article = OpenArticle {
+        id: ArticleId(1), path: path.clone(), version: 1, content_hash: String::new(),
+        offset: None, kind: DocKind::Article,
+    };
+    let (hub, _rx) = std::sync::mpsc::channel();
+    let mut settings = Settings::default();
+    settings.inoink.data_dir = dir.path().join("data");
+    let inoink = InoInk::open(&settings.inoink, hub.clone(), false).unwrap();
+    let portrait = Rectangle::from((1264, 1680));
+    let mut context = Context::new(Box::new(Pixmap::new(1264, 1680, 1)), None, inoink,
+                                   settings, Fonts::load().unwrap(), Box::new(FakeBattery::new()),
+                                   Box::new(LightLevels::default()), Box::new(0u16));
+    let mut reader = Reader::new_article(portrait, &article, &hub, &mut context).unwrap();
+    let dispatch = |reader: &mut Reader, context: &mut Context, evt: Event| {
+        reader.handle_event(&evt, &hub, &mut Bus::new(), &mut RenderQueue::new(), context);
+    };
+    for _ in 0..2 {
+        dispatch(&mut reader, &mut context, Event::Page(CycleDir::Next));
+    }
+    let anchor = reader.location();
+    assert!(anchor > 0);
+    let dpi = CURRENT_DEVICE.dpi;
+    let progress_height = (32.0 * f32::from(dpi) / 300.0).round() as i32;
+    let mut reference = HtmlDocument::new(&path).unwrap();
+    reference.set_viewer_stylesheet("css/inoink.css");
+    reference.set_top_reserve((56.0 * dpi as f32 / 300.0).round() as i32);
+    for (screen, size) in [(portrait, 14.0), (Rectangle::from((1680, 1264)), 14.0)] {
+        if *reader.rect() != screen {
+            context.display.dims = (screen.width(), screen.height());
+            reader.resize(screen, &hub, &mut RenderQueue::new(), &mut context);
+        } else {
+            dispatch(&mut reader, &mut context, Event::Slider(SliderId::FontSize, size, FingerStatus::Up));
+        }
+        let row = footer_rect(screen, dpi);
+        let footer = reader.child(locate_by_id(&reader, ViewId::ArticleFooter).unwrap());
+        let progress_top = screen.max.y - progress_height;
+        assert_eq!(footer.rect().min.y, progress_top);
+        assert_eq!(footer.rect().max, row.max);
+        reference.layout(screen.width(), (progress_top - screen.min.y) as u32, size, dpi);
+        assert_eq!(reader.location(), reference.resolve_location(Location::Exact(anchor)).unwrap(),
+                   "the same source anchor is on screen after reflow and rotation");
+        assert_eq!(reader.page_position(), reference.page_position(reader.location()),
+                   "pagination reserves progress before layout in both orientations");
+    }
+
+    // The landscape rendering must traverse every reflowed page, not draw a clipped portrait
+    // or full-height page and silently drop text where it meets the footer.
+    for _ in 0..reader.page_position().unwrap().0 {
+        dispatch(&mut reader, &mut context, Event::Page(CycleDir::Previous));
+    }
+    let screen = *reader.rect();
+    let footer_top = screen.max.y - progress_height;
+    let mut frame = Pixmap::new(screen.width(), screen.height(), 1);
+    let mut offset = reference.resolve_location(Location::Exact(0)).unwrap();
+    let total = reference.page_position(offset).unwrap().1;
+    assert!(total >= 4);
+    for n in 0..total {
+        assert_eq!(reader.location(), offset);
+        assert_eq!(reader.page_position(), Some((n, total)));
+        let (words, _) = reference.words(Location::Exact(offset)).unwrap();
+        let last_y = words.iter().map(|word| word.rect.min.y as i32).max().unwrap();
+        let last = words.iter().filter(|word| word.rect.min.y as i32 == last_y)
+            .map(|word| word.rect.to_rect()).reduce(|mut row, word| {
+                row.absorb(&word);
+                row
+            }).unwrap();
+        assert!(last.max.y <= footer_top, "last text line is above the reserved footer");
+        reader.render(&mut frame, last, &mut context.fonts);
+        assert!((last.min.y..last.max.y).any(|y| (last.min.x..last.max.x)
+            .any(|x| frame.get_pixel(x as u32, y as u32).gray() < 128)),
+            "the last line of reflowed page {n} is actually drawn");
+        if let Some(next) = reference.resolve_location(Location::Next(offset)) {
+            dispatch(&mut reader, &mut context, Event::Page(CycleDir::Next));
+            offset = next;
+        } else {
+            assert_eq!(n + 1, total);
+        }
     }
 }
 

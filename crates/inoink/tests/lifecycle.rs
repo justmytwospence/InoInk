@@ -57,10 +57,14 @@ struct Env {
 }
 
 fn engine_for(dir: &Path, slow: &Arc<Slow>, clock: &Arc<FixedClock>, tokens: &Arc<MemTokens>) -> SyncEngine {
+    engine_with_transport(dir, slow.clone(), clock, tokens)
+}
+
+fn engine_with_transport(dir: &Path, transport: Arc<dyn Transport>, clock: &Arc<FixedClock>, tokens: &Arc<MemTokens>) -> SyncEngine {
     let mut acfg = AppConfig::new("cid", "secret", "http://localhost/cb");
     acfg.base_url = "https://example.test/reader/api/0".into();
     acfg.token_url = "https://example.test/oauth2/token".into();
-    let api = ApiClient::new(acfg, slow.clone(), clock.clone(), tokens.clone()).unwrap();
+    let api = ApiClient::new(acfg, transport, clock.clone(), tokens.clone()).unwrap();
     let store = Store::open(&dir.join("db.sqlite"), "42").unwrap();
     let cache = Cache::new(&dir.join("cache"), "42", CacheConfig::default());
     SyncEngine::new(store, api, cache, Arc::new(NoImages), clock.clone(), SyncConfig { min_interval_secs: 0, ..Default::default() })
@@ -575,4 +579,296 @@ fn connections_that_never_come_count_as_failures() {
     assert!(wifi_requests(&e.drain()).is_empty(), "stopped: local changes do not turn the Wi-Fi on");
     e.h().submit(Command::SyncNow);
     assert_eq!(wifi_requests(&e.until(Duration::from_secs(2), |u| matches!(u, Update::Wifi(true)))), vec![true], "a tap does");
+}
+
+/// Holds the save request in flight until the test releases it.
+struct BlockSave {
+    fake: Arc<Fake>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<Receiver<()>>,
+}
+
+impl Transport for BlockSave {
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse> {
+        if req.url.contains("/save-web-page") {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+        }
+        self.fake.send(req)
+    }
+}
+
+#[test]
+fn replacement_chain_waits_for_inflight_save_before_recovery_or_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let clock = FixedClock::new(NOW);
+    let tokens = Arc::new(MemTokens::default());
+    *tokens.tokens.lock().unwrap() =
+        Some(Tokens { access_token: "acc".into(), refresh_token: "ref".into(), expires_at: NOW + 3600, scope: String::new() });
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let blocked = Arc::new(BlockSave { fake: fake.clone(), entered: entered_tx, release: std::sync::Mutex::new(release_rx) });
+    let successor_transport = Arc::new(Slow {
+        inner: fake.clone(),
+        delay: Duration::ZERO,
+        requests: AtomicUsize::new(0),
+        hang: AtomicBool::new(false),
+        fail: AtomicBool::new(false),
+    });
+    let path = dir.path().join("db.sqlite");
+    let mut ui = Store::open(&path, "42").unwrap();
+    ui.enqueue_org("save_web_page", &serde_json::json!({"url": "https://example.org/page"}).to_string()).unwrap();
+    let make_reopen = || {
+        let path = path.clone();
+        Box::new(move || Store::open(&path, "42")) as Reopen
+    };
+    let (tx, _rx) = channel();
+    let first = start(engine_with_transport(dir.path(), blocked, &clock, &tokens), "42", make_reopen(), tx);
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("save dispatched");
+    assert_eq!(ui.org_ops().unwrap()[0].state, "in_flight");
+    // Sign-out retains the stopped worker until a later sign-in starts its successor.
+    first.request_shutdown();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(ui.org_ops().unwrap()[0].state, "in_flight");
+    assert_eq!(successor_transport.requests.load(Ordering::SeqCst), 0);
+    // A pending content ID added during the POST must survive its acknowledgement and handoff.
+    ui.set_web_pages_pending_contents(&[ArticleId(999)].into_iter().collect()).unwrap();
+    let (tx, _rx) = channel();
+    let before = Instant::now();
+    let second = start_with_predecessor(
+        engine_for(dir.path(), &successor_transport, &clock, &tokens),
+        "42",
+        make_reopen(),
+        tx,
+        Options::default(),
+        Some(first),
+    );
+    let (tx, rx) = channel();
+    let third = start_with_predecessor(
+        engine_for(dir.path(), &successor_transport, &clock, &tokens),
+        "42",
+        make_reopen(),
+        tx,
+        Options::default(),
+        Some(second),
+    );
+    assert!(before.elapsed() < Duration::from_secs(1), "handoff blocked the caller");
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "successor started before predecessor stopped");
+    assert_eq!(successor_transport.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(ui.org_ops().unwrap()[0].state, "in_flight", "recovery must not run early");
+    release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap() {
+            Update::Cycle(_) => break,
+            _ => assert!(Instant::now() < deadline),
+        }
+    }
+    assert!(successor_transport.requests.load(Ordering::SeqCst) > 0);
+    assert!(ui.org_ops().unwrap().is_empty());
+    assert!(ui.web_pages_pending_contents().unwrap().contains(&ArticleId(999)), "a newer pending ID was lost");
+    assert_eq!(fake.count("save-web-page"), 1);
+    third.shutdown();
+}
+
+#[test]
+fn successor_rejects_other_account_credentials_after_predecessor_joins() {
+    use inoink::credentials::{Credentials, FileCredentials};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let clock = FixedClock::new(NOW);
+    let mut cfg = AppConfig::new("cid", "secret", "http://localhost/cb");
+    cfg.base_url = "https://example.test/reader/api/0".into();
+    cfg.token_url = "https://example.test/oauth2/token".into();
+    let file = FileCredentials::new(dir.path());
+    let mut credentials = Credentials::new(
+        &cfg,
+        &Tokens { access_token: "a-access".into(), refresh_token: "a-refresh".into(), expires_at: NOW + 3600, scope: String::new() },
+    );
+    credentials.user_id = "42".into();
+    file.save_credentials(&credentials).unwrap();
+    let make_engine = |transport: Arc<dyn Transport>| {
+        let api = ApiClient::new(cfg.clone(), transport, clock.clone(), Arc::new(FileCredentials::for_account(dir.path(), "42"))).unwrap();
+        let store = Store::open(&dir.path().join("db.sqlite"), "42").unwrap();
+        let cache = Cache::new(&dir.path().join("cache"), "42", CacheConfig::default());
+        SyncEngine::new(store, api, cache, Arc::new(NoImages), clock.clone(), SyncConfig { min_interval_secs: 0, ..Default::default() })
+    };
+    let path = dir.path().join("db.sqlite");
+    let mut ui = Store::open(&path, "42").unwrap();
+    ui.enqueue_org("save_web_page", &serde_json::json!({"url": "https://example.org/first"}).to_string()).unwrap();
+    let make_reopen = || {
+        let path = path.clone();
+        Box::new(move || Store::open(&path, "42")) as Reopen
+    };
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let blocked = Arc::new(BlockSave { fake: fake.clone(), entered: entered_tx, release: std::sync::Mutex::new(release_rx) });
+    let (tx, _rx) = channel();
+    let first = start(make_engine(blocked), "42", make_reopen(), tx);
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let second_id = ui.enqueue_org("save_web_page", &serde_json::json!({"url": "https://example.org/second"}).to_string()).unwrap();
+    let successor_transport = Arc::new(Slow {
+        inner: fake.clone(),
+        delay: Duration::ZERO,
+        requests: AtomicUsize::new(0),
+        hang: AtomicBool::new(false),
+        fail: AtomicBool::new(false),
+    });
+    let successor = make_engine(successor_transport.clone());
+    credentials.user_id = "B".into();
+    credentials.access_token = "b-access".into();
+    credentials.refresh_token = "b-refresh".into();
+    file.save_credentials(&credentials).unwrap();
+    let (tx, rx) = channel();
+    let next = start_with_predecessor(successor, "42", make_reopen(), tx, Options::default(), Some(first));
+    assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+    release_tx.send(()).unwrap();
+    loop {
+        if matches!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Update::Status(SyncStatus::NeedsSignIn)) {
+            break;
+        }
+    }
+    assert_eq!(successor_transport.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(fake.count("save-web-page"), 1);
+    assert!(ui.org_ops().unwrap().iter().any(|op| op.id == second_id && op.state == "pending"));
+    next.shutdown();
+}
+
+struct RotatingRefresh {
+    blocked: AtomicBool,
+    fake: Arc<Fake>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<Receiver<()>>,
+}
+
+impl Transport for RotatingRefresh {
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse> {
+        if req.url.contains("/oauth2/token") {
+            if !self.blocked.swap(true, Ordering::SeqCst) {
+                self.entered.send(()).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+            }
+            return Ok(resp(200, r#"{"access_token":"rotated-access","refresh_token":"rotated-refresh","expires_in":1}"#));
+        }
+        self.fake.send(req)
+    }
+}
+
+#[test]
+fn successor_reloads_rotated_tokens_after_predecessor_joins() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let clock = FixedClock::new(NOW);
+    let tokens = Arc::new(MemTokens::default());
+    *tokens.tokens.lock().unwrap() =
+        Some(Tokens { access_token: "old-access".into(), refresh_token: "old-refresh".into(), expires_at: NOW, scope: String::new() });
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let blocked = Arc::new(RotatingRefresh {
+        blocked: AtomicBool::new(false),
+        fake: fake.clone(),
+        entered: entered_tx,
+        release: std::sync::Mutex::new(release_rx),
+    });
+    let successor_transport = Mock::new();
+    let (refresh_tx, refresh_rx) = channel();
+    *successor_transport.fallback.lock().unwrap() = Some(Box::new(move |req| {
+        if req.url.contains("/oauth2/token") {
+            refresh_tx.send(req.body.clone()).unwrap();
+            Ok(resp(200, r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#))
+        } else {
+            fake.send(req)
+        }
+    }));
+    let path = dir.path().join("db.sqlite");
+    let make_reopen = || {
+        let path = path.clone();
+        Box::new(move || Store::open(&path, "42")) as Reopen
+    };
+    let (tx, _rx) = channel();
+    let first = start(engine_with_transport(dir.path(), blocked, &clock, &tokens), "42", make_reopen(), tx);
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let successor = engine_with_transport(dir.path(), successor_transport, &clock, &tokens);
+    let (tx, _rx) = channel();
+    let next = start_with_predecessor(successor, "42", make_reopen(), tx, Options::default(), Some(first));
+    assert!(refresh_rx.recv_timeout(Duration::from_millis(200)).is_err());
+    release_tx.send(()).unwrap();
+    next.submit(Command::SyncNow);
+    let body = refresh_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(matches!(body, Some(Body::Form(ref pairs)) if pairs.iter().any(|(k, v)| k == "refresh_token" && v == "rotated-refresh")));
+    next.shutdown();
+}
+
+struct BlockSavedRefresh {
+    fake: Arc<Fake>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<Receiver<()>>,
+}
+
+impl Transport for BlockSavedRefresh {
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse> {
+        if req.url.contains("/stream/contents/") && req.url.contains("starred") {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+        }
+        self.fake.send(req)
+    }
+}
+
+struct FailSavedRefresh(Arc<Fake>);
+impl Transport for FailSavedRefresh {
+    fn send(&self, req: &HttpRequest) -> Result<HttpResponse> {
+        if req.url.contains("/stream/contents/") && req.url.contains("starred") {
+            return Err(inoink::error::Error::Offline);
+        }
+        self.0.send(req)
+    }
+}
+
+#[test]
+fn replacement_save_cannot_be_overwritten_by_predecessors_stale_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Fake::new();
+    let clock = FixedClock::new(NOW);
+    let tokens = Arc::new(MemTokens::default());
+    *tokens.tokens.lock().unwrap() =
+        Some(Tokens { access_token: "acc".into(), refresh_token: "ref".into(), expires_at: NOW + 3600, scope: String::new() });
+    let path = dir.path().join("db.sqlite");
+    let mut ui = Store::open(&path, "42").unwrap();
+    ui.set_web_pages_pending_contents(&[ArticleId(999)].into_iter().collect()).unwrap();
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let blocked = Arc::new(BlockSavedRefresh { fake: fake.clone(), entered: entered_tx, release: std::sync::Mutex::new(release_rx) });
+    let make_reopen = || {
+        let path = path.clone();
+        Box::new(move || Store::open(&path, "42")) as Reopen
+    };
+    let (tx, _rx) = channel();
+    let first = start(engine_with_transport(dir.path(), blocked, &clock, &tokens), "42", make_reopen(), tx);
+    entered_rx.recv_timeout(Duration::from_secs(10)).expect("saved-page refresh dispatched");
+    ui.enqueue_org("save_web_page", &serde_json::json!({"url": "https://example.org/new"}).to_string()).unwrap();
+    let (tx, rx) = channel();
+    let next = start_with_predecessor(
+        engine_with_transport(dir.path(), Arc::new(FailSavedRefresh(fake.clone())), &clock, &tokens),
+        "42",
+        make_reopen(),
+        tx,
+        Options::default(),
+        Some(first),
+    );
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    assert_eq!(fake.count("save-web-page"), 0);
+    release_tx.send(()).unwrap();
+    loop {
+        if matches!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Update::Cycle(_)) {
+            break;
+        }
+    }
+    assert_eq!(fake.count("save-web-page"), 1);
+    let pending = ui.web_pages_pending_contents().unwrap();
+    assert!(pending.contains(&ArticleId(1)), "new save ID lost: {pending:?}");
+    assert!(pending.contains(&ArticleId(999)), "unresolved ID lost: {pending:?}");
+    next.shutdown();
 }

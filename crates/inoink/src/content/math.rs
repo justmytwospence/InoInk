@@ -191,62 +191,78 @@ pub enum TexSegment<'a> {
 
 /// Splits text into plain runs and TeX formulas (`\( \)`, `\[ \]`, `$$ $$` and careful `$ $`).
 pub fn split_tex(text: &str) -> Vec<TexSegment<'_>> {
+    tex_segments(text).collect()
+}
+
+pub(super) fn tex_segments(text: &str) -> impl Iterator<Item = TexSegment<'_>> {
     let b = text.as_bytes();
-    let mut out: Vec<TexSegment<'_>> = Vec::new();
     let mut text_start = 0;
     let mut i = 0;
-    while i < b.len() {
-        let found: Option<(usize, usize, usize, MathMode)> = match b[i] {
-            b'\\' if i + 1 < b.len() => match b[i + 1] {
-                b'$' => {
-                    i += 2;
-                    continue;
+    let mut pending = None;
+    let (mut paren, mut bracket, mut double, mut single) = (0, 0, 0, 0);
+    std::iter::from_fn(move || {
+        if pending.is_some() {
+            return pending.take();
+        }
+        while i < b.len() {
+            let found = match b[i] {
+                b'\\' if i + 1 < b.len() => match b[i + 1] {
+                    b'(' => next_close(text, i + 2, "\\)", &mut paren).map(|c| (i + 2, c, c + 2, MathMode::Inline)),
+                    b'[' => next_close(text, i + 2, "\\]", &mut bracket).map(|c| (i + 2, c, c + 2, MathMode::Display)),
+                    _ => {
+                        i += 2;
+                        continue;
+                    }
+                },
+                b'$' if b.get(i + 1) == Some(&b'$') => {
+                    next_close(text, i + 2, "$$", &mut double).map(|c| (i + 2, c, c + 2, MathMode::Display))
                 }
-                b'(' => find_close(text, i + 2, "\\)").map(|c| (i + 2, c, c + 2, MathMode::Inline)),
-                b'[' => find_close(text, i + 2, "\\]").map(|c| (i + 2, c, c + 2, MathMode::Display)),
-                _ => {
-                    i += 2;
-                    continue;
-                }
-            },
-            b'$' if b.get(i + 1) == Some(&b'$') => find_close(text, i + 2, "$$").map(|c| (i + 2, c, c + 2, MathMode::Display)),
-            b'$' => single_dollar(text, i).map(|c| (i + 1, c, c + 1, MathMode::Inline)),
-            _ => None,
-        };
-        match found {
-            Some((cs, ce, end, mode)) if valid_content(&text[cs..ce]) => {
-                if text_start < i {
-                    out.push(TexSegment::Text(&text[text_start..i]));
-                }
-                out.push(TexSegment::Math(text[cs..ce].trim(), mode));
+                b'$' => single_dollar(text, i, &mut single).map(|c| (i + 1, c, c + 1, MathMode::Inline)),
+                _ => None,
+            };
+            if let Some((cs, ce, end, mode)) = found.filter(|&(cs, ce, ..)| valid_content(&text[cs..ce])) {
+                let prefix = &text[text_start..i];
+                let formula = TexSegment::Math(text[cs..ce].trim(), mode);
                 i = end;
                 text_start = end;
+                if prefix.is_empty() {
+                    return Some(formula);
+                }
+                pending = Some(formula);
+                return Some(TexSegment::Text(prefix));
             }
-            _ => {
-                // Skip the whole opener so "$$" is not retried as a single dollar.
-                i += if b[i] == b'$' && b.get(i + 1) == Some(&b'$') { 2 } else { 1 };
-            }
+            // Skip the whole opener so "$$" is not retried as a single dollar.
+            i += if b[i] == b'$' && b.get(i + 1) == Some(&b'$') { 2 } else { 1 };
         }
-    }
-    if text_start < text.len() {
-        out.push(TexSegment::Text(&text[text_start..]));
-    }
-    out
+        let rest = &text[text_start..];
+        text_start = text.len();
+        (!rest.is_empty()).then_some(TexSegment::Text(rest))
+    })
 }
 
 fn valid_content(s: &str) -> bool {
-    !s.trim().is_empty() && s.chars().count() <= MAX_TEX
+    s.len() <= MAX_TEX * 4 && s.chars().count() <= MAX_TEX && !s.trim().is_empty()
+}
+
+// The search starts move forward and always follow an unescaped opener. Cache each
+// delimiter's next closer (including EOF), so failed openers don't rescan the same suffix.
+fn next_close(text: &str, from: usize, close: &str, next: &mut usize) -> Option<usize> {
+    if *next < from {
+        *next = find_close(text, from, close).unwrap_or(text.len());
+    }
+    (*next < text.len()).then_some(*next)
 }
 
 fn find_close(text: &str, from: usize, close: &str) -> Option<usize> {
     let b = text.as_bytes();
+    let close = close.as_bytes();
     let mut i = from;
     while i < b.len() {
-        if b[i] == b'\\' && !close.starts_with('\\') {
+        if b[i] == b'\\' && !close.starts_with(b"\\") {
             i += 2;
             continue;
         }
-        if text[i..].starts_with(close) {
+        if b[i..].starts_with(close) {
             return Some(i);
         }
         i += 1;
@@ -255,26 +271,15 @@ fn find_close(text: &str, from: usize, close: &str) -> Option<usize> {
 }
 
 /// The closing `$` for a single-dollar formula opened at `open`, by Pandoc's rule plus a TeX test.
-fn single_dollar(text: &str, open: usize) -> Option<usize> {
+fn single_dollar(text: &str, open: usize, next: &mut usize) -> Option<usize> {
     let b = text.as_bytes();
-    let next = text[open + 1..].chars().next()?;
-    if next.is_whitespace() {
+    if text[open + 1..].chars().next()?.is_whitespace() {
         return None;
     }
-    let mut i = open + 1;
-    let close = loop {
-        if i >= b.len() {
-            return None;
-        }
-        match b[i] {
-            b'\\' => i += 2,
-            b'$' => break i,
-            _ => i += 1,
-        }
-    };
+    let close = next_close(text, open + 1, "$", next)?;
     let content = &text[open + 1..close];
     let last = content.chars().next_back()?;
-    if last.is_whitespace() || b.get(close + 1).is_some_and(|c| c.is_ascii_digit()) {
+    if content.len() > MAX_TEX * 4 || last.is_whitespace() || b.get(close + 1).is_some_and(|c| c.is_ascii_digit()) {
         return None;
     }
     let texish = content.chars().any(|c| matches!(c, '\\' | '^' | '_' | '{' | '}' | '='))
@@ -574,6 +579,21 @@ mod tests {
         for t in ["$5 and $10", "costs $5.", r"\$x\$", "$ x $", r"\(x"] {
             assert_eq!(split_tex(t), vec![Text(t)], "{t}");
         }
+    }
+
+    #[test]
+    fn split_tex_handles_multibyte_text_inside_formulas() {
+        assert_eq!(split_tex(r"Before \(é+π\) after"), vec![Text("Before "), Math("é+π", MathMode::Inline), Text(" after")]);
+        assert_eq!(split_tex(r"\[π²\]"), vec![Math("π²", MathMode::Display)]);
+        assert_eq!(split_tex(r"$$é\$π$$"), vec![Math(r"é\$π", MathMode::Display)]);
+        assert_eq!(split_tex(r"\(π"), vec![Text(r"\(π")]);
+    }
+
+    #[test]
+    fn unmatched_openers_keep_their_text_without_repeated_suffix_scans() {
+        let prefix = r"\(\[".repeat(100_000);
+        let text = format!(r"{prefix} and $$x^2$$");
+        assert_eq!(split_tex(&text), vec![Text(&text[..prefix.len() + 5]), Math("x^2", MathMode::Display)]);
     }
 
     fn find(node: &Handle, name: &str) -> Option<Handle> {

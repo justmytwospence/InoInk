@@ -1,24 +1,32 @@
 #!/bin/sh
-# Native, isolated preview for Apple Silicon Macs: offline fixtures, an offline snapshot of real
-# articles (--inoreader), or the live Inoreader account with real sync (--live).
+# Native preview for Apple Silicon Macs: live by default, offline fixtures (--sample),
+# or an offline snapshot of real articles (--inoreader).
 # --capture runs the scripted tour without a window instead and keeps its screens for screen review
 # (doc/INOINK-SCREEN-REVIEW.md).
 set -eu
 
 usage() {
- echo 'Usage: scripts/preview-macos.sh [--reset] [--inoreader [--refresh] | --live] [--scale NUMBER] [--build-only]'
- echo '       scripts/preview-macos.sh --capture [--inoreader [--refresh]] [--device CODENAME:MODEL]'
+ echo 'Usage: scripts/preview-macos.sh [--live | --sample | --inoreader] [--refresh] [--scale NUMBER] [--build-only]'
+ echo '       scripts/preview-macos.sh --capture [--sample | --inoreader [--refresh]] [--device CODENAME:MODEL]'
+ echo '       scripts/preview-macos.sh --sample --reset'
+ echo 'Default: live account with real sync; --live is an alias. Capture defaults to offline sample.'
+ echo '--refresh requires --inoreader; --reset requires explicit --sample and cannot accompany capture or build-only.'
 }
 invalid() { echo "error: $*" >&2; usage >&2; exit 2; }
-reset=0 build_only=0 inoreader=0 refresh=0 live=0 scale=0.5 capture=0 device=
+reset=0 build_only=0 mode=live explicit=0 refresh=0 scale=0.5 capture=0 device=
+select_mode() {
+ [ "$explicit" = 0 ] || [ "$mode" = "$1" ] || invalid 'conflicting preview modes'
+ mode=$1; explicit=1
+}
 while [ "$#" -gt 0 ]; do
  case $1 in
   --help) usage; exit 0 ;;
   --reset) reset=1 ;;
   --capture) capture=1 ;;
   --device) [ "$#" -ge 2 ] || invalid '--device requires CODENAME:MODEL'; device=$2; shift ;;
-  --inoreader) inoreader=1 ;;
-  --live) live=1 ;;
+  --inoreader) select_mode snapshot ;;
+  --sample) select_mode sample ;;
+  --live) select_mode live ;;
   --refresh) refresh=1 ;;
   --build-only) build_only=1 ;;
   --scale) [ "$#" -ge 2 ] || invalid '--scale requires a number'; scale=$2; shift ;;
@@ -26,16 +34,91 @@ while [ "$#" -gt 0 ]; do
  esac
  shift
 done
+[ "$capture" = 0 ] || [ "$explicit" = 1 ] || mode=sample
+[ "$reset" = 0 ] || { [ "$explicit" = 1 ] && [ "$mode" = sample ]; } || invalid '--reset requires explicit --sample'
 [ "$reset" = 0 ] || [ "$build_only" = 0 ] || invalid '--reset cannot be combined with --build-only'
-[ "$refresh" = 0 ] || [ "$inoreader" = 1 ] || invalid '--refresh requires --inoreader'
+[ "$refresh" = 0 ] || [ "$mode" = snapshot ] || invalid '--refresh requires --inoreader'
 [ "$refresh" = 0 ] || [ "$build_only" = 0 ] || invalid '--refresh cannot be combined with --build-only'
-[ "$reset" = 0 ] || [ "$inoreader" = 0 ] || invalid '--reset cannot be combined with --inoreader; use --refresh'
-[ "$live" = 0 ] || [ "$inoreader" = 0 ] || invalid '--live cannot be combined with --inoreader'
-[ "$live" = 0 ] || [ "$reset" = 0 ] || invalid '--reset cannot be combined with --live'
-[ "$capture" = 0 ] || [ "$live" = 0 ] || invalid '--capture cannot be combined with --live'
+[ "$capture" = 0 ] || [ "$mode" != live ] || invalid '--capture cannot be combined with --live'
 [ "$capture" = 0 ] || [ "$build_only" = 0 ] || invalid '--capture cannot be combined with --build-only'
-[ "$capture" = 0 ] || [ "$reset" = 0 ] || invalid '--capture always starts from fresh sample data; drop --reset'
+[ "$capture" = 0 ] || [ "$reset" = 0 ] || invalid '--capture cannot be combined with --reset'
 [ -z "$device" ] || [ "$capture" = 1 ] || invalid '--device requires --capture'
+# Resolve the physical parent even when some directories have yet to be created.
+# Keep the nearest existing directory for the Git worktree check.
+canonical_profile_path() {
+ profile=$1
+ case $profile in /*) ;; *) invalid 'live profile path must be absolute' ;; esac
+ case $profile in *//*) invalid 'invalid live profile path component' ;; esac
+ while [ "${profile%/}" != "$profile" ]; do profile=${profile%/}; done
+ [ -n "$profile" ] || invalid 'live profile path cannot be root'
+ case $profile in *//*|*/./*|*/../*|*/.|*/..) invalid 'invalid live profile path component' ;; esac
+ case $profile in *.run.lock|*.run.lock/*) invalid 'live profile path uses a reserved .run.lock component' ;; esac
+ [ ! -L "$profile" ] || invalid 'live profile path cannot be a symlink'
+ leaf=${profile##*/}
+ parent=${profile%/*}; [ -n "$parent" ] || parent=/
+ suffix=
+ while [ ! -d "$parent" ]; do
+  [ ! -e "$parent" ] && [ ! -L "$parent" ] || invalid 'live profile parent is not a directory'
+  suffix=/${parent##*/}$suffix
+  parent=${parent%/*}; [ -n "$parent" ] || parent=/
+ done
+ nearest=$(CDPATH= cd -P -- "$parent" && pwd -P) || invalid 'cannot resolve live profile parent'
+ if [ "$nearest" = / ]; then DEV_STATE=/$leaf; else DEV_STATE=$nearest/$leaf; fi
+ if [ -n "$suffix" ]; then DEV_STATE=${nearest%/}$suffix/$leaf; fi
+}
+validate_profile_location() {
+ # The one project-local profile is permitted only while the root ignore rule
+ # actually protects its credentials. All other checkout paths remain forbidden.
+ if [ "$requested" = "$ROOT/.dev/simulator" ]; then
+  [ ! -L "$ROOT/.dev" ] || invalid 'project-local .dev cannot be a symlink'
+ fi
+ if [ "$DEV_STATE" = "$ROOT/.dev/simulator" ]; then
+  [ ! -L "$ROOT/.dev" ] || invalid 'project-local .dev cannot be a symlink'
+  ignore_result=$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM
+   git -C "$ROOT" -c core.excludesFile=/dev/null check-ignore --no-index -v -- .dev/simulator/data/credentials.json 2>/dev/null) || invalid 'project-local credentials are not gitignored'
+  case $ignore_result in .gitignore:*:!*) invalid 'project-local credentials are not gitignored' ;; .gitignore:*) ;; *) invalid 'project-local credentials must be ignored by .gitignore' ;; esac
+  return
+ fi
+ case $DEV_STATE in "$ROOT"|"$ROOT"/*) invalid "live profile overlaps checkout: $DEV_STATE" ;; esac
+ case $ROOT in "$DEV_STATE"/*) invalid "live profile overlaps checkout: $DEV_STATE" ;; esac
+ ancestor=$nearest
+ while :; do
+  [ ! "$ancestor" -ef "$ROOT" ] || invalid "live profile overlaps checkout: $DEV_STATE"
+  [ "$ancestor" != / ] || break
+  ancestor=${ancestor%/*}; [ -n "$ancestor" ] || ancestor=/
+ done
+ if [ -e "$DEV_STATE" ]; then
+  ancestor=$ROOT
+  while :; do
+   [ ! "$ancestor" -ef "$DEV_STATE" ] || invalid "live profile overlaps checkout: $DEV_STATE"
+   [ "$ancestor" != / ] || break
+   ancestor=${ancestor%/*}; [ -n "$ancestor" ] || ancestor=/
+  done
+ fi
+ git_dir=$nearest
+ [ ! -d "$DEV_STATE" ] || git_dir=$DEV_STATE
+ git_status=0
+ git_result=$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM
+  LC_ALL=C git -C "$git_dir" rev-parse --show-toplevel 2>&1) || git_status=$?
+ if [ "$git_status" = 0 ]; then
+  invalid "live profile is inside Git worktree or metadata: $DEV_STATE"
+ fi
+ case $git_result in
+  'fatal: not a git repository'|'fatal: not a git repository (or any of the parent directories): .git') ;;
+  *) invalid "cannot verify live profile Git location: $DEV_STATE ($git_result)" ;;
+ esac
+}
+# Validate live path before dependencies, without creating any profile state.
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
+DEV_STATE=
+if [ "$mode" = live ] && [ "$build_only" = 0 ]; then
+ if [ -n "${INOINK_DEV_DIR:-}" ]; then requested=$INOINK_DEV_DIR
+ else requested=$ROOT/.dev/simulator
+ fi
+ command -v git >/dev/null 2>&1 || { echo 'error: install git before running the preview' >&2; exit 1; }
+ canonical_profile_path "$requested"
+ validate_profile_location
+fi
 # The emulator takes the codename and model number from the environment, like a Kobo.
 product=${device:-monza:390}; model=${product#*:}; product=${product%:*}
 case $product in ''|[!A-Za-z]*|*[!A-Za-z0-9]*) invalid 'invalid device; expected CODENAME:MODEL, for example spaBW:391' ;; esac
@@ -44,36 +127,47 @@ case $model in ''|*[!0-9]*) invalid 'invalid device; expected CODENAME:MODEL, fo
 case $scale in ''|*[!0-9.eE+-]*) invalid 'invalid scale' ;; esac
 printf '%s\n' "$scale" | awk 'BEGIN { ok=0 } /^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$/ { if ($0+0 >= 0.1 && $0+0 <= 2.0) ok=1 } END { exit !ok }' || invalid 'scale must be finite and between 0.1 and 2.0'
 [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || { echo 'error: native preview requires macOS on Apple Silicon (arm64)' >&2; exit 1; }
-for cmd in brew cargo rustc xcrun make curl shasum tar; do
+for cmd in brew cargo rustc xcrun make curl shasum tar git; do
  command -v "$cmd" >/dev/null 2>&1 || { echo "error: install $cmd before running the preview (Xcode command-line tools and Rust are required)" >&2; exit 1; }
 done
 xcrun --find clang >/dev/null || { echo 'error: install Xcode command-line tools (xcode-select --install)' >&2; exit 1; }
-ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
 cd "$ROOT"
 BASE=$ROOT/target/macos-preview
 NATIVE=$BASE/native
 STATE=$BASE/state
-LOCK=$BASE/run.lock
-mkdir -p "$BASE"
-if ! mkdir "$LOCK" 2>/dev/null; then
- pid=$(cat "$LOCK/pid" 2>/dev/null || :)
- case $pid in
-  ''|*[!0-9]*) echo 'error: preview lock has no valid PID; refusing automatic removal' >&2 ;;
-  *)
-   if kill -0 "$pid" 2>/dev/null; then echo "error: preview already running (PID $pid)" >&2; exit 1; fi
-   echo "error: stale preview lock (PID $pid); refusing automatic removal" >&2 ;;
- esac
- # A stale PID check cannot safely authorize deletion: another launch may own
- # the path by then. Leave recovery to the user, including incomplete locks.
- echo 'After confirming no preview or build is running, manually remove this directory:' >&2
- printf '  %s\n' "$LOCK" >&2
- exit 1
-fi
-echo "$$" > "$LOCK/pid"
+checkout_lock= profile_lock= migration_stage=
 child= stage= publishing=0 had_data=0 interrupted=0 work=
+acquire_lock() {
+ lock_path=$1
+ if ! mkdir "$lock_path" 2>/dev/null; then
+  if [ -e "$lock_path/.inoink-dev-profile" ] || [ -L "$lock_path/.inoink-dev-profile" ] ||
+     [ -e "$lock_path/data/credentials.json" ] || [ -L "$lock_path/data/credentials.json" ]; then
+   echo "error: $lock_path contains live profile data and is NOT safe to delete" >&2
+   return 1
+  fi
+  pid=$(cat "$lock_path/pid" 2>/dev/null || :)
+  case $pid in
+   ''|*[!0-9]*) echo 'error: preview lock has no valid PID; refusing automatic removal' >&2 ;;
+   *)
+    if kill -0 "$pid" 2>/dev/null; then echo "error: preview already running (PID $pid)" >&2
+    else echo "error: stale preview lock (PID $pid); refusing automatic removal" >&2; fi ;;
+  esac
+  echo 'After confirming no preview or build is running, manually remove this directory:' >&2
+  printf '  %s\n' "$lock_path" >&2
+  return 1
+ fi
+ echo "$$" > "$lock_path/pid"
+}
+release_lock() {
+ [ -n "$1" ] || return 0
+ [ "$(cat "$1/pid" 2>/dev/null || :)" = "$$" ] || return 0
+ # Remove only our PID; rmdir refuses a nonempty or replaced lock.
+ rm -f "$1/pid"
+ rmdir "$1" 2>/dev/null || :
+}
 cleanup() {
  [ -z "$work" ] || rm -rf "$work"
- # A failed publication restores the old data before removing our staging area.
+ [ -z "$migration_stage" ] || rm -rf "$migration_stage"
  if [ -n "$stage" ]; then
   if [ "$publishing" = 1 ]; then
    if [ -e "$stage/backup" ]; then
@@ -88,11 +182,12 @@ cleanup() {
   fi
   [ -z "$stage" ] || rm -rf "$stage"
  fi
- # Only release our own lock; never recursively delete a replacement or its files.
- [ "$(cat "$LOCK/pid" 2>/dev/null || :)" = "$$" ] || return 0
- rm -f "$LOCK/pid"
- rmdir "$LOCK" 2>/dev/null || :
+ release_lock "$profile_lock"
+ release_lock "$checkout_lock"
 }
+mkdir -p "$BASE"
+acquire_lock "$BASE/run.lock" || exit 1
+checkout_lock=$BASE/run.lock
 on_signal() {
  sig=$1; code=$2
  interrupted=$code
@@ -208,29 +303,87 @@ run_child() {
  if [ "$interrupted" != 0 ] && [ "$1" != emulate ]; then return "$interrupted"; fi
  return "$status"
 } 9<&0
+guard_live_data() {
+ guarded=$1
+ if [ -e "$guarded/.inoink-dev-profile" ] || [ -L "$guarded/.inoink-dev-profile" ] ||
+    [ -e "$guarded/data/credentials.json" ] || [ -L "$guarded/data/credentials.json" ]; then
+  echo "error: refusing to overwrite or open live profile data: $guarded" >&2
+  exit 1
+ fi
+}
 online=
-if [ "$live" = 1 ]; then
- # The real account: changes made here sync to Inoreader, and syncing uses the app
- # registration's daily request allowance (register a separate app to keep the Kobo's apart).
+if [ "$mode" = live ]; then
  umask 077
- STATE=$BASE/live
+ STATE=$DEV_STATE
+ mkdir -p "$(dirname "$STATE")"
+ canonical_profile_path "$STATE"
+ validate_profile_location
+ STATE=$DEV_STATE
+ acquire_lock "${STATE}.run.lock" || exit 1
+ profile_lock=${STATE}.run.lock
+ check_cancelled
+ legacy=$BASE/live
+ if [ ! -e "$STATE" ] && [ ! -L "$STATE" ] && { [ -e "$legacy" ] || [ -L "$legacy" ]; }; then
+  [ ! -L "$legacy" ] && [ ! -L "$legacy/data" ] || { echo 'error: symlinked legacy profile or data' >&2; exit 1; }
+  [ ! -e "$legacy/data/preview-sandbox.json" ] && [ ! -L "$legacy/data/preview-sandbox.json" ] || { echo 'error: legacy profile is a snapshot sandbox' >&2; exit 1; }
+  [ ! -e "$BASE/live.migrated" ] && [ ! -L "$BASE/live.migrated" ] || { echo "error: legacy backup already exists: $BASE/live.migrated" >&2; exit 1; }
+  migration_stage=$(mktemp -d "$(dirname "$STATE")/.inoink-migration.XXXXXXXX")
+  cp -Rp "$legacy/." "$migration_stage/"
+  check_cancelled
+  [ ! -e "$STATE" ] && [ ! -L "$STATE" ] || { echo "error: migration destination already exists: $STATE; source retained at $legacy" >&2; exit 1; }
+  stage_inode=$(LC_ALL=C ls -di "$migration_stage" | awk '{print $1}')
+  stage_name=${migration_stage##*/}
+  mv "$migration_stage" "$STATE"
+  migration_stage=
+  state_inode=$(LC_ALL=C ls -di "$STATE" | awk '{print $1}')
+  if [ "$stage_inode" != "$state_inode" ]; then
+   echo "error: migration destination collision: copied data retained at $STATE/$stage_name; source retained at $legacy" >&2
+   exit 1
+  fi
+  if [ "$interrupted" != 0 ]; then
+   echo "error: migration published at $STATE; source retained at $legacy" >&2
+   exit "$interrupted"
+  fi
+  [ ! -e "$BASE/live.migrated" ] && [ ! -L "$BASE/live.migrated" ] || { echo "error: migration published at $STATE; backup collision at $BASE/live.migrated; source retained at $legacy" >&2; exit 1; }
+  legacy_inode=$(LC_ALL=C ls -di "$legacy" | awk '{print $1}')
+  if ! mv "$legacy" "$BASE/live.migrated"; then
+   echo "error: migration published at $STATE; source retained at $legacy" >&2
+   exit 1
+  fi
+  backup_inode=$(LC_ALL=C ls -di "$BASE/live.migrated" | awk '{print $1}')
+  if [ "$legacy_inode" != "$backup_inode" ]; then
+   echo "error: migration backup collision; source retained at $BASE/live.migrated/live; published profile retained at $STATE" >&2
+   exit 1
+  fi
+  if [ "$interrupted" != 0 ]; then
+   echo "error: migration published at $STATE; source retained at $BASE/live.migrated" >&2
+   exit "$interrupted"
+  fi
+ fi
+ [ ! -L "$STATE" ] || { echo 'error: live profile path cannot be a symlink' >&2; exit 1; }
+ [ ! -L "$STATE/data" ] || { echo 'error: live profile data cannot be a symlink' >&2; exit 1; }
+ [ ! -e "$STATE/data/preview-sandbox.json" ] && [ ! -L "$STATE/data/preview-sandbox.json" ] || { echo 'error: live profile is a snapshot sandbox' >&2; exit 1; }
  mkdir -p "$STATE/data"
- echo 'Live preview: changes sync to your Inoreader account.'
+ chmod 700 "$STATE" "$STATE/data"
+ [ ! -L "$STATE/.inoink-dev-profile" ] || { echo 'error: live profile marker cannot be a symlink' >&2; exit 1; }
+ : > "$STATE/.inoink-dev-profile"
+ chmod 600 "$STATE/.inoink-dev-profile"
+ echo "Live dev profile: $STATE"
+ echo 'Changes sync to your real Inoreader account.'
  if [ ! -f "$STATE/data/credentials.json" ]; then
-  client=${INOINK_CLIENT_ID:-}
-  redirect=${INOINK_REDIRECT_URI:-}
-  [ -n "$client" ] || { printf 'Inoreader app ID: '; read -r client; }
-  [ -n "$redirect" ] || { printf 'Registered redirect URI (for example http://localhost:8080/callback): '; read -r redirect; }
-  run_child "$bin/inoink-cli" authorize --client-id "$client" --redirect-uri "$redirect" --out "$STATE/data/credentials.json" || exit $?
+  echo 'Sign in once in Settings > Accounts > Set up from a phone...; you can open that setup address on this Mac. Later launches reuse this profile.'
  fi
  online=--online
-elif [ "$inoreader" = 1 ]; then
+elif [ "$mode" = snapshot ]; then
  umask 077
  REAL=$BASE/inoreader
  STATE=$REAL/state
  AUTH=$REAL/auth
  mkdir -p "$STATE"
  echo 'Snapshot sandbox: all actions stay local. Refresh replaces local changes.'
+ if [ "$refresh" = 1 ] && { [ -e "$STATE/data" ] || [ -L "$STATE/data" ]; }; then
+  guard_live_data "$STATE"
+ fi
  if { [ -e "$STATE/data" ] || [ -L "$STATE/data" ]; } && [ ! -f "$STATE/data/preview-sandbox.json" ]; then
   echo 'error: existing real preview data is missing the sandbox marker' >&2; exit 1
  fi
@@ -259,6 +412,7 @@ elif [ "$inoreader" = 1 ]; then
  fi
 elif [ "$capture" = 0 ]; then
  check_cancelled
+ guard_live_data "$STATE"
  [ "$reset" = 0 ] || rm -rf "$STATE"
  mkdir -p "$STATE"
  if [ ! -d "$STATE/data" ]; then
@@ -271,18 +425,18 @@ check_cancelled
 if [ "$capture" = 1 ]; then
  # The tour works on a throwaway copy with default settings, so every capture starts from the
  # same state and the preview's own data, settings and screenshots stay as they are.
- mode=sample
- [ "$inoreader" = 0 ] || mode=inoreader
+ capture_mode=sample
+ [ "$mode" != snapshot ] || capture_mode=inoreader
  umask 077
- mkdir -p "$BASE/captures/$mode"
+ mkdir -p "$BASE/captures/$capture_mode"
  work=$(mktemp -d "$BASE/captures/.capture.XXXXXXXX")
- if [ "$inoreader" = 1 ]; then
+ if [ "$mode" = snapshot ]; then
   cp -R "$STATE/data" "$work/data"
  else
   "$bin/inoink-cli" fixtures --output "$work/data" || exit 1
  fi
  check_cancelled
- echo "Capturing the scripted tour on $product ($mode data)."
+ echo "Capturing the scripted tour on $product ($capture_mode data)."
  capture_tour() {
   unset INOINK_CLIENT_ID INOINK_CLIENT_SECRET INOINK_REDIRECT_URI
   export SDL_VIDEODRIVER=dummy PRODUCT="$product" MODEL_NUMBER="$model" INOINK_SETTINGS="$work/Settings.toml"
@@ -292,9 +446,9 @@ if [ "$capture" = 1 ]; then
  check_cancelled
  count=$(find "$work/shots" -maxdepth 1 -name '*.png' 2>/dev/null | wc -l | tr -d ' ')
  [ "$count" -gt 0 ] || { echo 'error: the tour saved no screens' >&2; exit 1; }
- rm -rf "$BASE/captures/$mode/$product"
- mv "$work/shots" "$BASE/captures/$mode/$product"
- echo "Captured $count screens in target/macos-preview/captures/$mode/$product."
+ rm -rf "$BASE/captures/$capture_mode/$product"
+ mv "$work/shots" "$BASE/captures/$capture_mode/$product"
+ echo "Captured $count screens in target/macos-preview/captures/$capture_mode/$product."
  exit 0
 fi
 mkdir -p "$STATE/screenshots"

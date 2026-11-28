@@ -26,11 +26,31 @@ Module paths are in `crates/inoink/src`.
 | Mark all as read | `POST /mark-all-as-read` s, ts | none by design (see limitation) | `ApiClient::mark_all_read` | `api_contract` | not run | Implemented but not used by UI bulk actions: a timestamp cutoff cannot guarantee scope. UI bulk enumerates frozen IDs and uses edit-tag |
 | Active Search create | `POST /active_search/create` JSON term, filter_type, filter_id, article_ids, search_filters, search_match, search_feed_popularity | Manage > Monitoring | `ApiClient::create_active_search` | `api_contract` | not run | Validation failures can be HTTP 202; Pro limit 30; not idempotent |
 | Active Search delete | `GET /active_search/delete` id | Manage > Monitoring (confirmed) | `ApiClient::delete_active_search` | `api_contract` | not run | Destructive GET per docs; confirmed in UI, never retried blindly |
-| Saved progress (undocumented) | `GET /stream/contents/user/-/state/com.google/{starred,archived}?progress=1`: each item gains `savedProgress {kind, length, progress, finished, archiveWhenFinished, position}` | Read later and Archive rows, filter and open position | `api::types::parse_saved_progress`, `SyncEngine::refresh_progress` | `api::types` unit tests, `sync_faults` | PASS (read-only probe 2026-11) | Not in the documentation; only the starred and archived streams answer (reading list and saved-web-pages never carry it); `length` is seconds; read-only, there is no way to write progress |
+| Saved progress (undocumented) | `GET /stream/contents/user/-/state/com.google/{starred,archived}?progress=1`: each item gains `savedProgress {kind, length, progress, finished, archiveWhenFinished, position}` | Read later and Archive rows, filter and open position | `api::types::parse_saved_progress`, `SyncEngine::refresh_progress` | `api::types` unit tests, `sync_faults` | PASS (read-only probe 2026-11) | Not in the documentation; only the starred and archived streams answer (reading list and saved-web-pages never carry it); `length` is seconds; InoInk reads but does not write progress; no OAuth write contract has been verified |
 | Archive (undocumented) | `GET /stream/items/ids` and `/stream/contents` (`progress=1`) on `user/-/state/com.google/archived`; `POST /edit-tag` a/r with that tag | Archive tab, Archive and Restore actions | `Membership::Archived`, `SyncEngine::refresh_archive` | `store_intent`, `sync_faults` | PASS (probe 2026-11-22) | Not in the documentation. Inoreader moves the article out of Read later when it is archived and back when it is saved; `a=archived&r=starred` and `a=starred&r=archived` each keep `savedProgress`, a lone removal drops it. An article's `categories` never list it and `unread-count` omits the stream, so it is learned only from the listing. A restore resets the saved date |
 | Date saved (undocumented) | item field `starred` (seconds) on every starred item | Read later "Recently saved" order | `api::types::parse_item` | `api::types` unit tests | PASS (read-only probe 2026-11) | Not in the documentation |
+| Save web page (undocumented) | `POST /save-web-page?url=...&return_url=1&star=1`, JSON `{}` | Link and page menus: Save page to Read later | `ApiClient::save_web_page` | `api_contract`, `sync_faults` | NOT RUN | OAuth use and response format inferred from third-party implementation; uncertain outcomes are not retried |
 | Saved web pages / annotated streams | stream IDs `user/-/state/com.google/{saved-web-pages,annotated}` | `Collection` | `api_contract` | not run | Saved-pages content equals what the API returns; not guaranteed identical to the website's views |
 | Rate limiting | headers `X-Reader-Zone{1,2}-{Limit,Usage}`, `X-Reader-Limits-Reset-After`; 429 | Settings > Inoreader API budget; Main menu > Status | `api::quota` | `sync_faults` | PASS (2000 per zone reported live) | Limits depend on the plan; until a header is seen, 100 per zone is assumed and labelled estimated |
+
+## Research: saving a URL and writing progress
+
+The public API documentation does not describe either operation. URL saving has not been
+validated with the owner's account.
+The [official Firefox extension 6.0.12](https://addons.mozilla.org/firefox/downloads/file/5091118/rss_reader_extension_inoreader-6.0.12.xpi)
+uses `POST /reader/api/0/save-web-page` with an encoded `url`, `return_url=1`, `star=1` and a JSON
+object body; `star=1` targets Read later. An [independent implementation](https://github.com/azu/irodr/blob/master/src/sources/inoreader/inoreader-source.ts)
+uses Bearer authentication and parses a plain-text `/article/<hex>` response. This is source
+evidence, not an InoInk live test or a documented guarantee. The implementation uses
+OAuth, queues the URL, treats a lost or unexpected response as an unknown outcome without blindly
+retrying, and fetches content separately after acknowledging the returned ID. It does not upload
+HTML or use browser cookies. Own-account OAuth validation: **NOT RUN**.
+
+The website uses the private Xajax function `save_article_progress`; inspection of its
+[JavaScript bundle](https://www.inoreader.com/dist/main.js?v=14.14&h=82ffc95364ef) found
+position, finish, restart and archive-when-finished requests. These were inspected, not invoked.
+No OAuth progress-write contract or OAuth access to Xajax has been established. InoInk does not
+call this private writer or the private annotation writers.
 
 ## Deliberately not called (no documented request contract)
 
@@ -41,7 +61,8 @@ Module paths are in `crates/inoink/src`.
 
 - Interactive account-wide search: search is local, over downloaded articles. Active Search
   creates persistent monitoring feeds and is not a transient query.
-- Creating/removing a saved web page from an arbitrary URL.
+- Removing a saved web page from an arbitrary URL: no documented endpoint was found. URL saving
+  uses an undocumented endpoint; see the research above.
 - Annotation editing: no documented endpoint. The website uses private xajax calls
   (`new_annotation`, `edit_annotation`, `delete_annotation`) with session cookies; InoInk does not
   call them. Offsets are UTF-16 code units of the rendered article text (`Range.toString()`),

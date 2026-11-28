@@ -43,6 +43,8 @@ use crate::view::keyboard::Keyboard;
 use crate::view::menu::{Menu, MenuKind};
 use crate::view::menu_entry::MenuEntry;
 use crate::view::notification::show_notification;
+use crate::view::inoink::article_bar::{ArticleBar, ArticleFooter, FooterStatus};
+use crate::view::inoink::navigation_footer::footer_rect;
 use crate::settings::{ButtonScheme, QueueTitles};
 use crate::settings::{guess_frontlight, FinishedAction, SouthEastCornerAction, BottomRightGestureAction, SouthStripAction, WestStripAction, EastStripAction};
 use crate::settings::{DEFAULT_FONT_FAMILY, DEFAULT_TEXT_ALIGN, DEFAULT_LINE_HEIGHT, DEFAULT_MARGIN_WIDTH};
@@ -97,6 +99,7 @@ pub struct Reader {
     article: Option<ArticleBinding>,
     /// Set when this reader shows a linked page (its address); nothing about it is saved.
     web: Option<String>,
+    web_content_bytes: usize,
     /// How far through an InoInk article the end of the shown page is (0 to 1).
     progress: f32,
     /// The article's page (0-based) and page count, when known.
@@ -105,8 +108,7 @@ pub struct Reader {
     last_saved_page: usize,
     /// Titles of the previous and next articles of the list (articles only).
     queue_titles: (Option<String>, Option<String>),
-    /// Name them beside the progress line on every page (Settings > Previous and next titles > Always).
-    queue_titles_always: bool,
+    footer_options: ReaderFooterOptions,
     /// When an article change was last requested, to ignore repeats while it opens.
     article_nav_at: Option<std::time::Instant>,
     /// The article's title, shown in the top margin of every page but the first (where the
@@ -125,6 +127,24 @@ pub struct Reader {
     /// Where text changes keep the reading position: the offset of the word that began the page
     /// when the changes started, and the page shown since (a page turn starts afresh).
     text_anchor: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ReaderFooterOptions {
+    enabled: bool,
+    neighbor_titles: bool,
+}
+
+impl ReaderFooterOptions {
+    fn content_rect(self, mut rect: Rectangle) -> Rectangle {
+        if self.enabled {
+            let dpi = CURRENT_DEVICE.dpi;
+            let progress_height = scale_by_dpi(32.0, dpi) as i32;
+            let titles_height = if self.neighbor_titles { scale_by_dpi(64.0, dpi) as i32 } else { 0 };
+            rect.max.y = (rect.max.y - progress_height - titles_height).max(rect.min.y);
+        }
+        rect
+    }
 }
 
 /// Live reflow while an Aa panel slider is dragged. Reflows are throttled: a value that arrives
@@ -366,21 +386,52 @@ fn word_separator(lang: &str) -> &'static str {
     }
 }
 
-/// Titles of the articles before and after `id` in the reading queue.
-fn queue_titles(context: &Context, id: ArticleId) -> (Option<String>, Option<String>) {
-    let Some(q) = context.inoink.queue.as_ref() else { return (None, None) };
+/// Titles of the neighboring articles in the reading queue.
+fn queue_titles(context: &Context, neighbors: (Option<ArticleId>, Option<ArticleId>)) -> (Option<String>, Option<String>) {
     let title = |n: ArticleId| {
         let t = context.inoink.store().and_then(|s| s.article_record(n).ok().flatten()).map(|r| r.title.trim().to_string()).unwrap_or_default();
         if t.is_empty() { "Untitled".to_string() } else { t }
     };
-    (q.previous_before(id).map(title), q.next_after(id).map(title))
+    (neighbors.0.map(title), neighbors.1.map(title))
 }
 
 impl Reader {
+    fn content_rect(&self) -> Rectangle {
+        self.footer_options.content_rect(self.rect)
+    }
+
+    fn article_bars_visible(&self) -> bool {
+        locate::<ArticleBar>(self).is_some()
+    }
+
+    fn footer_rect_for(&self, rect: Rectangle) -> Rectangle {
+        let content = self.footer_options.content_rect(rect);
+        let row_height = if self.article_bars_visible() { footer_rect(rect, CURRENT_DEVICE.dpi).height() as i32 } else { 0 };
+        rect![rect.min.x, (content.max.y - row_height).max(rect.min.y), rect.max.x, rect.max.y]
+    }
+
+    fn footer_rect(&self) -> Rectangle {
+        self.footer_rect_for(self.rect)
+    }
+
+    fn interaction_content_rect(&self) -> Rectangle {
+        let mut content = self.content_rect();
+        if self.footer_options.enabled {
+            content.max.y = content.max.y.min(self.footer_rect().min.y);
+        }
+        content
+    }
+
+    fn visible_bound(&self, chunk: &RenderChunk, bound: Boundary) -> Option<Rectangle> {
+        let rect = (bound * chunk.scale).to_rect() - chunk.frame.min + chunk.position;
+        let visible = chunk.frame - chunk.frame.min + chunk.position;
+        rect.intersection(&visible)?.intersection(&self.interaction_content_rect())
+    }
+
     pub fn new(rect: Rectangle, info: Info, hub: &Hub, context: &mut Context) -> Option<Reader> {
         let path = info.file.path.clone();
         let doc = open(&path)?;
-        Reader::with_document(rect, info, doc, hub, context)
+        Reader::with_document(rect, info, doc, Some(hub), ReaderFooterOptions::default(), context)
     }
 
     /// Opens a cached InoInk article: the document root is the article's cache directory.
@@ -398,18 +449,27 @@ impl Reader {
             .. Default::default()
         });
         let binding = ArticleBinding { id: article.id, version: article.version, content_hash: article.content_hash.clone(), kind: article.kind };
-        let mut reader = Reader::with_document(rect, info, Box::new(doc), hub, context)?;
+        let is_article = article.kind == crate::view::inoink::actions::DocKind::Article;
+        let neighbors = if is_article {
+            context.inoink.queue.as_ref().map_or((None, None), |q| {
+                (q.previous_before(article.id), q.next_after(article.id))
+            })
+        } else {
+            (None, None)
+        };
+        let titles = queue_titles(context, neighbors);
+        let footer = ReaderFooterOptions {
+            enabled: true,
+            neighbor_titles: context.settings.inoink.queue_titles == QueueTitles::Always
+                && (titles.0.is_some() || titles.1.is_some()),
+        };
+        let mut reader = Reader::with_document(rect, info, Box::new(doc), Some(hub), footer, context)?;
         reader.article = Some(binding);
+        reader.queue_titles = titles;
         // Switched here from the article's other document: Return goes back to it.
         reader.doc_return = context.inoink.doc_return.take().filter(|(id, kind)| *id == article.id && *kind != article.kind).map(|(_, kind)| kind);
-        if article.kind == crate::view::inoink::actions::DocKind::Article {
-            reader.queue_titles = queue_titles(context, article.id);
-            reader.queue_titles_always = context.settings.inoink.queue_titles == QueueTitles::Always;
-            if let Some(q) = context.inoink.queue.clone() {
-                for n in [q.previous_before(article.id), q.next_after(article.id)].into_iter().flatten() {
-                    crate::view::inoink::actions::prefetch(context, n);
-                }
-            }
+        for neighbor in [neighbors.0, neighbors.1].into_iter().flatten() {
+            crate::view::inoink::actions::prefetch(context, neighbor);
         }
         reader.load_article_highlights(context);
         let mut rq = RenderQueue::new();
@@ -595,18 +655,59 @@ impl Reader {
             .. Default::default()
         };
         info.reader = Some(ReaderInfo { current_page: 0, .. Default::default() });
-        let mut reader = Reader::with_document(rect, info, Box::new(doc), hub, context)?;
+        let footer = ReaderFooterOptions { enabled: true, ..ReaderFooterOptions::default() };
+        let mut reader = Reader::with_document(rect, info, Box::new(doc), Some(hub), footer, context)?;
         reader.web = Some(url.to_string());
+        reader.refresh_footer(context);
+        reader.web_content_bytes = std::fs::metadata(path).map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
         reader.ephemeral = true;
         Some(reader)
     }
 
-    fn with_document(rect: Rectangle, mut info: Info, doc: Box<dyn Document>, hub: &Hub, context: &mut Context) -> Option<Reader> {
+    /// Opens a public page with self-contained resources and no article binding or cache lease.
+    pub fn new_web_content(rect: Rectangle, page: &inoink::web::PageDocument, _hub: &Hub, context: &mut Context) -> Option<Reader> {
+        let bytes = page.assets.values().fold(page.html.len(), |total, bytes| total.saturating_add(bytes.len()));
+        let mut doc = HtmlDocument::new_from_memory_with_assets(&page.html, Arc::clone(&page.assets));
+        doc.set_viewer_stylesheet("css/inoink.css");
+        let info = Info {
+            file: FileInfo { path: PathBuf::from(MEM_SCHEME), kind: "html".to_string(), size: 0 },
+            title: page.title.clone(),
+            .. Default::default()
+        };
+        // The navigation helper paints the first page in the same event as the frame replacement.
+        let footer = ReaderFooterOptions { enabled: true, ..ReaderFooterOptions::default() };
+        let mut reader = Reader::with_document(rect, info, Box::new(doc), None, footer, context)?;
+        {
+            // HtmlDocument supplies a single marker page when layout produces nothing.
+            // Do not replace an actionable frame with that blank page.
+            let mut doc = reader.doc.lock().ok()?;
+            let location = Location::Exact(reader.current_page);
+            if doc.page_position(reader.current_page) == Some((0, 1))
+                && doc.words(location.clone()).is_none_or(|(words, _)| words.is_empty())
+                && doc.images(location).is_none_or(|(images, _)| images.is_empty())
+            {
+                return None;
+            }
+        }
+        reader.web = Some(page.requested_url.clone());
+        reader.refresh_footer(context);
+        reader.web_content_bytes = bytes;
+        reader.ephemeral = true;
+        Some(reader)
+    }
+
+    /// Source HTML and asset bytes retained by this temporary reader.
+    pub fn web_content_bytes(&self) -> Option<usize> {
+        self.web.as_ref().map(|_| self.web_content_bytes)
+    }
+
+    fn with_document(rect: Rectangle, mut info: Info, doc: Box<dyn Document>, hub: Option<&Hub>, footer_options: ReaderFooterOptions, context: &mut Context) -> Option<Reader> {
         let id = ID_FEEDER.next();
         let settings = &context.settings;
 
         Some(doc).and_then(|mut doc| {
-            let (width, height) = context.display.dims;
+            let content = footer_options.content_rect(rect);
+            let (width, height) = (content.width(), content.height());
             let font_size = info.reader.as_ref().and_then(|r| r.font_size)
                                 .unwrap_or(settings.reader.font_size);
 
@@ -721,7 +822,9 @@ impl Reader {
 
             println!("{}", info.file.path.display());
 
-            hub.send(Event::Update(UpdateMode::Partial)).ok();
+            if let Some(hub) = hub {
+                hub.send(Event::Update(UpdateMode::Partial)).ok();
+            }
 
             Some(Reader {
                 id,
@@ -753,12 +856,13 @@ impl Reader {
                 finished: false,
                 article: None,
                 web: None,
+                web_content_bytes: 0,
                 progress: 0.0,
-            page_pos: None,
+                page_pos: None,
                 last_checkpoint: std::time::Instant::now(),
                 last_saved_page: 0,
                 queue_titles: (None, None),
-                queue_titles_always: false,
+                footer_options,
                 article_nav_at: None,
                 running_header: None,
                 first_location: None,
@@ -784,7 +888,7 @@ impl Reader {
         };
 
         let mut doc = HtmlDocument::new_from_memory(html);
-        let (width, height) = context.display.dims;
+        let (width, height) = (rect.width(), rect.height());
         let font_size = context.settings.reader.font_size;
         doc.layout(width, height, font_size, CURRENT_DEVICE.dpi);
         let pages_count = doc.pages_count();
@@ -834,12 +938,13 @@ impl Reader {
             finished: false,
             article: None,
             web: None,
+            web_content_bytes: 0,
             progress: 0.0,
             page_pos: None,
             last_checkpoint: std::time::Instant::now(),
             last_saved_page: 0,
             queue_titles: (None, None),
-            queue_titles_always: false,
+            footer_options: ReaderFooterOptions::default(),
             article_nav_at: None,
             running_header: None,
             first_location: None,
@@ -863,7 +968,7 @@ impl Reader {
                                   .cloned().unwrap_or_default();
         let dims = doc.dims(location).unwrap_or((3.0, 4.0));
         let screen_margin_width = self.view_port.margin_width;
-        let scale = scaling_factor(&self.rect, &cropping_margin, screen_margin_width, dims, self.view_port.zoom_mode);
+        let scale = scaling_factor(&self.content_rect(), &cropping_margin, screen_margin_width, dims, self.view_port.zoom_mode);
         if let Some((pixmap, _)) = doc.pixmap(Location::Exact(location), scale, CURRENT_DEVICE.color_samples()) {
             let frame = rect![(cropping_margin.left * pixmap.width as f32).ceil() as i32,
                               (cropping_margin.top * pixmap.height as f32).ceil() as i32,
@@ -1073,7 +1178,7 @@ impl Reader {
             },
             ScrollMode::Page => {
                 let frame_height = self.cache[&location].frame.height() as i32;
-                let available_height = self.rect.height() as i32 - 2 * self.view_port.margin_width;
+                let available_height = self.content_rect().height() as i32 - 2 * self.view_port.margin_width;
                 if frame_height > available_height {
                     next_top_offset = next_top_offset.max(0).min(frame_height - available_height);
                 } else {
@@ -1110,7 +1215,7 @@ impl Reader {
         let Resource { frame, .. } = self.cache[&self.current_page];
         let next_page_offset = self.view_port.page_offset + delta;
         let vpw = self.rect.width() as i32 - 2 * self.view_port.margin_width;
-        let vph = self.rect.height() as i32 - 2 * self.view_port.margin_width;
+        let vph = self.content_rect().height() as i32 - 2 * self.view_port.margin_width;
         let vprect = rect![pt!(0), pt!(vpw, vph)] + next_page_offset + frame.min;
 
         if vprect.overlaps(&frame) {
@@ -1136,7 +1241,7 @@ impl Reader {
                             ScrollMode::Screen => {
                                 let first_chunk = self.chunks.first().cloned().unwrap();
                                 let mut location = first_chunk.location;
-                                let available_height = self.rect.height() as i32 - 2 * self.view_port.margin_width;
+                                let available_height = self.content_rect().height() as i32 - 2 * self.view_port.margin_width;
                                 let mut height = 0;
 
                                 loop {
@@ -1175,7 +1280,7 @@ impl Reader {
                                 Location::Exact(location)
                             },
                             ScrollMode::Page => {
-                                let available_height = self.rect.height() as i32 - 2 * self.view_port.margin_width;
+                                let available_height = self.content_rect().height() as i32 - 2 * self.view_port.margin_width;
                                 if self.view_port.page_offset.y > 0 {
                                     self.view_port.page_offset.y = (self.view_port.page_offset.y - available_height).max(0);
                                     Location::Exact(current_page)
@@ -1216,7 +1321,7 @@ impl Reader {
                                 }
                             },
                             ScrollMode::Page => {
-                                let available_height = self.rect.height() as i32 - 2 * self.view_port.margin_width;
+                                let available_height = self.content_rect().height() as i32 - 2 * self.view_port.margin_width;
                                 let frame_height = self.cache[&current_page].frame.height() as i32;
                                 let next_top_offset = self.view_port.page_offset.y + available_height;
                                 if frame_height < available_height || next_top_offset == frame_height {
@@ -1466,19 +1571,20 @@ impl Reader {
         self.chunks.clear();
         let mut location = self.current_page;
         let smw = self.view_port.margin_width;
+        let content = self.content_rect();
 
         match self.view_port.zoom_mode {
             ZoomMode::FitToPage => {
                 self.load_pixmap(location);
                 self.load_text(location);
                 let Resource { frame, scale, .. } = self.cache[&location];
-                let dx = smw + ((self.rect.width() - frame.width()) as i32 - 2 * smw) / 2;
-                let dy = smw + ((self.rect.height() - frame.height()) as i32 - 2 * smw) / 2;
-                self.chunks.push(RenderChunk { frame, location, position: pt!(dx, dy), scale });
+                let dx = (content.width() as i32 - frame.width() as i32) / 2;
+                let dy = (content.height() as i32 - frame.height() as i32) / 2;
+                self.chunks.push(RenderChunk { frame, location, position: content.min + pt!(dx, dy), scale });
             },
             ZoomMode::FitToWidth => match self.view_port.scroll_mode {
                 ScrollMode::Screen => {
-                    let available_height = self.rect.height() as i32 - 2 * smw;
+                    let available_height = content.height() as i32 - 2 * smw;
                     let mut height = 0;
                     while height < available_height {
                         self.load_pixmap(location);
@@ -1487,7 +1593,7 @@ impl Reader {
                         if location == self.current_page {
                             frame.min.y += self.view_port.page_offset.y;
                         }
-                        let position = pt!(smw, smw + height);
+                        let position = content.min + pt!(smw, smw + height);
                         self.chunks.push(RenderChunk { frame, location, position, scale });
                         height += frame.height() as i32;
                         if let Ok(mut doc) = self.doc.lock() {
@@ -1520,11 +1626,11 @@ impl Reader {
                 ScrollMode::Page => {
                     self.load_pixmap(location);
                     self.load_text(location);
-                    let available_height = self.rect.height() as i32 - 2 * smw;
+                    let available_height = content.height() as i32 - 2 * smw;
                     let Resource { mut frame, scale, .. } = self.cache[&location];
                     frame.min.y += self.view_port.page_offset.y;
                     frame.max.y = (frame.min.y + available_height).min(frame.max.y);
-                    let position = pt!(smw, smw + (available_height - frame.height() as i32) / 2);
+                    let position = content.min + pt!(smw, smw + (available_height - frame.height() as i32) / 2);
                     self.chunks.push(RenderChunk { frame, location, position, scale });
                 },
             },
@@ -1532,11 +1638,11 @@ impl Reader {
                 self.load_pixmap(location);
                 self.load_text(location);
                 let Resource { frame, scale, .. } = self.cache[&location];
-                let vpw = self.rect.width() as i32 - 2 * smw;
-                let vph = self.rect.height() as i32 - 2 * smw;
+                let vpw = content.width() as i32 - 2 * smw;
+                let vph = content.height() as i32 - 2 * smw;
                 let vpr = rect![pt!(0), pt!(vpw, vph)] + self.view_port.page_offset + frame.min;
                 if let Some(rect) = frame.intersection(&vpr) {
-                    let position = pt!(smw) + rect.min - vpr.min;
+                    let position = content.min + pt!(smw) + rect.min - vpr.min;
                     self.chunks.push(RenderChunk { frame: rect, location, position, scale });
                 }
             },
@@ -1546,7 +1652,7 @@ impl Reader {
         // previous update (the panel itself is left alone until the release refresh).
         let live = self.live_text.is_some();
         if live {
-            let mut area = self.rect;
+            let mut area = content;
             if let Some(index) = locate_by_id(self, ViewId::TextPanel) {
                 area.max.y = self.child(index).rect().min.y;
             }
@@ -1571,16 +1677,26 @@ impl Reader {
         self.update_annotations();
         self.update_noninverted_regions(context.fb.inverted());
 
+        if self.footer_options.enabled {
+            self.page_pos = self.doc.lock().unwrap().page_position(self.current_page);
+        }
         if self.article.is_some() {
             let next = self.doc.lock().unwrap().resolve_location(Location::Next(last_location));
             self.progress = next.map(|n| n as f32 / self.pages_count.max(1) as f32).unwrap_or(1.0).clamp(0.0, 1.0);
-            let position = self.doc.lock().unwrap().page_position(self.current_page);
-            self.page_pos = position;
             // Back on the page a jump left: nothing to return to any more.
             while self.history.back() == Some(&self.current_page) {
                 self.history.pop_back();
             }
             self.return_label = self.compute_return_label();
+        }
+        if self.footer_options.enabled {
+            // The normal full-reader repaint already includes the footer. A live text change
+            // only repaints the portion of the page above the panel.
+            if let Some((id, rect)) = self.refresh_footer(context) {
+                if live {
+                    rq.add(RenderData::no_wait(id, rect, update_mode));
+                }
+            }
         }
 
         if !live && (self.view_port.zoom_mode == ZoomMode::FitToPage ||
@@ -1682,7 +1798,12 @@ impl Reader {
         self.search = Some(s);
     }
 
+    fn bottom_chrome_start(&self) -> usize {
+        locate::<TopBar>(self).or_else(|| locate::<ArticleBar>(self)).map_or(0, |i| i + 2)
+    }
+
     fn toggle_keyboard(&mut self, enable: bool, id: Option<ViewId>, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
+        let start_index = self.bottom_chrome_start();
         if let Some(index) = locate::<Keyboard>(self) {
             if enable {
                 return;
@@ -1691,14 +1812,13 @@ impl Reader {
             let mut rect = *self.child(index).rect();
             rect.absorb(self.child(index-1).rect());
 
-            if index == 1 {
+            if index == start_index + 1 {
                 rect.absorb(self.child(index+1).rect());
                 self.children.drain(index - 1 ..= index + 1);
                 rq.add(RenderData::expose(rect, UpdateMode::Gui));
             } else {
                 self.children.drain(index - 1 ..= index);
 
-                let start_index = locate::<TopBar>(self).map(|index| index+2).unwrap_or(0);
                 let y_min = self.child(start_index).rect().min.y;
                 let delta_y = rect.height() as i32;
 
@@ -1725,18 +1845,20 @@ impl Reader {
             let thickness = scale_by_dpi(THICKNESS_MEDIUM, dpi) as i32;
             let (small_thickness, big_thickness) = halves(thickness);
 
+            let content = self.interaction_content_rect();
             let mut kb_rect = rect![self.rect.min.x,
-                                    self.rect.max.y - (small_height + 3 * big_height) as i32 + big_thickness,
+                                    content.max.y - (small_height + 3 * big_height) as i32 + big_thickness,
                                     self.rect.max.x,
-                                    self.rect.max.y - small_height - small_thickness];
+                                    content.max.y - small_height - small_thickness];
 
             let number = matches!(id, Some(ViewId::GoToPageInput) |
                                       Some(ViewId::GoToResultsPageInput) |
                                       Some(ViewId::NamePageInput));
 
-            let index = rlocate::<Filler>(self).unwrap_or(0);
+            let bottom_separator = rlocate::<Filler>(self).filter(|i| *i >= start_index);
+            let index = bottom_separator.unwrap_or(start_index);
 
-            if index == 0 {
+            if bottom_separator.is_none() {
                 let separator = Filler::new(rect![self.rect.min.x, kb_rect.max.y,
                                                   self.rect.max.x, kb_rect.max.y + thickness],
                                             BLACK);
@@ -1751,7 +1873,7 @@ impl Reader {
                                         BLACK);
             self.children.insert(index, Box::new(separator) as Box<dyn View>);
 
-            if index == 0 {
+            if bottom_separator.is_none() {
                 for i in index..index+3 {
                     rq.add(RenderData::new(self.child(i).id(), *self.child(i).rect(), UpdateMode::Gui));
                 }
@@ -1761,7 +1883,6 @@ impl Reader {
                 }
 
                 let delta_y = kb_rect.height() as i32 + thickness;
-                let start_index = locate::<TopBar>(self).map(|index| index+2).unwrap_or(0);
 
                 for i in start_index..index {
                     let shifted_rect = *self.child(i).rect() + pt!(0, -delta_y);
@@ -1825,7 +1946,7 @@ impl Reader {
             let dpi = CURRENT_DEVICE.dpi;
             let thickness = scale_by_dpi(THICKNESS_MEDIUM, dpi) as i32;
             let small_height = scale_by_dpi(SMALL_BAR_HEIGHT, dpi) as i32;
-            let index = locate::<TopBar>(self).map(|index| index+2).unwrap_or(0);
+            let index = self.bottom_chrome_start();
 
             let sp_rect = *self.child(index).rect() - pt!(0, small_height);
             let y_min = sp_rect.max.y;
@@ -1855,7 +1976,7 @@ impl Reader {
                 self.toggle_keyboard(false, None, hub, rq, context);
             }
 
-            if self.child(0).is::<TopBar>() {
+            if locate::<TopBar>(self).is_some() {
                 self.toggle_bars(Some(false), hub, rq, context);
             } else {
                 let mut rect = *self.child(index).rect();
@@ -1875,17 +1996,20 @@ impl Reader {
             let thickness = scale_by_dpi(THICKNESS_MEDIUM, dpi) as i32;
             let (small_thickness, big_thickness) = halves(thickness);
             let small_height = scale_by_dpi(SMALL_BAR_HEIGHT, dpi) as i32;
-            let index = locate::<TopBar>(self).map(|index| index+2).unwrap_or(0);
+            let index = self.bottom_chrome_start();
 
-            if index == 0 {
-                let sp_rect = rect![self.rect.min.x, self.rect.max.y - small_height - small_thickness,
-                                    self.rect.max.x, self.rect.max.y - small_height + big_thickness];
+            let standalone = locate::<TopBar>(self).is_none();
+            let content = self.interaction_content_rect();
+
+            if standalone {
+                let sp_rect = rect![self.rect.min.x, content.max.y - small_height - small_thickness,
+                                    self.rect.max.x, content.max.y - small_height + big_thickness];
                 let separator = Filler::new(sp_rect, BLACK);
                 self.children.insert(index, Box::new(separator) as Box<dyn View>);
             }
 
-            let sp_rect = rect![self.rect.min.x, self.rect.max.y - 2 * small_height - small_thickness,
-                                self.rect.max.x, self.rect.max.y - 2 * small_height + big_thickness];
+            let sp_rect = rect![self.rect.min.x, content.max.y - 2 * small_height - small_thickness,
+                                self.rect.max.x, content.max.y - 2 * small_height + big_thickness];
             let y_min = sp_rect.max.y;
             let rect = rect![self.rect.min.x, y_min,
                              self.rect.max.x, y_min + small_height - thickness];
@@ -1898,7 +2022,7 @@ impl Reader {
             rq.add(RenderData::new(self.child(index).id(), *self.child(index).rect(), UpdateMode::Gui));
             rq.add(RenderData::new(self.child(index+1).id(), *self.child(index+1).rect(), UpdateMode::Gui));
 
-            if index == 0 {
+            if standalone {
                 rq.add(RenderData::new(self.child(index+2).id(), *self.child(index+2).rect(), UpdateMode::Gui));
             }
 
@@ -1909,7 +2033,7 @@ impl Reader {
 
     fn toggle_bars(&mut self, enable: Option<bool>, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         if self.article.is_some() || self.web.is_some() {
-            self.toggle_article_bar(enable, rq, context);
+            self.toggle_article_bar(enable, hub, rq, context);
             return;
         }
 
@@ -2689,7 +2813,8 @@ impl Reader {
         }
 
         let anchor = anchor_offset(self.text_anchor, self.current_page);
-        let (width, height) = context.display.dims;
+        let content = self.content_rect();
+        let (width, height) = (content.width(), content.height());
         if self.reflowable {
             let mut doc = self.doc.lock().unwrap();
             if let Some(ref family) = change.font_family {
@@ -2822,7 +2947,7 @@ impl Reader {
                 let doc = self.doc.lock().unwrap();
                 doc.dims(index).unwrap()
             };
-            let scale = scaling_factor(&self.rect, margin, self.view_port.margin_width, dims, self.view_port.zoom_mode);
+            let scale = scaling_factor(&self.content_rect(), margin, self.view_port.margin_width, dims, self.view_port.zoom_mode);
             if x_ratio >= margin.left && x_ratio <= (1.0 - margin.right) {
                 self.view_port.page_offset.x = (scale * (x_ratio - margin.left) * dims.0) as i32;
             } else {
@@ -2982,7 +3107,7 @@ impl Reader {
             if let Some(words) = self.text.get(&chunk.location) {
                 for word in words {
                     if word.location >= start && word.location <= end {
-                        let rect = (word.rect * chunk.scale).to_rect() - chunk.frame.min + chunk.position;
+                        let Some(rect) = self.visible_bound(chunk, word.rect) else { continue };
                         if let Some(ref mut r) = result {
                             r.absorb(&rect);
                         } else {
@@ -3163,8 +3288,8 @@ impl Reader {
         id.and_then(|id| context.inoink.store().and_then(|s| s.article_record(id).ok().flatten())).map(|r| r.title).unwrap_or_default()
     }
 
-    fn toggle_article_bar(&mut self, enable: Option<bool>, rq: &mut RenderQueue, context: &mut Context) {
-        use crate::view::inoink::article_bar::{ArticleBar, ArticleFooter};
+    fn toggle_article_bar(&mut self, enable: Option<bool>, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
+        let old_footer = self.footer_rect();
         if let Some(index) = locate::<ArticleBar>(self) {
             if let Some(true) = enable {
                 return;
@@ -3173,111 +3298,161 @@ impl Reader {
             rect.absorb(self.child(index + 1).rect());
             self.children.drain(index..=index + 1);
             rq.add(RenderData::expose(rect, UpdateMode::Gui));
-            if let Some(fi) = locate_by_id(self, ViewId::ArticleFooter) {
-                let r = *self.child(fi).rect();
-                self.children.remove(fi);
-                rq.add(RenderData::expose(r, UpdateMode::Gui));
-            }
         } else {
             if let Some(false) = enable {
                 return;
             }
-            let dpi = CURRENT_DEVICE.dpi;
-            let thickness = scale_by_dpi(THICKNESS_MEDIUM, dpi) as i32;
-            let (small_thickness, big_thickness) = halves(thickness);
-            let small_height = scale_by_dpi(SMALL_BAR_HEIGHT, dpi) as i32;
-            let bar_rect = rect![self.rect.min.x, self.rect.min.y, self.rect.max.x, self.rect.min.y + small_height - small_thickness];
-            let bar = if let Some(url) = self.web.clone() {
-                let host = url.split('/').nth(2).unwrap_or(&url).to_string();
-                ArticleBar::for_web(bar_rect, host)
-            } else {
-                let Some(id) = self.article.as_ref().map(|a| a.id) else { return };
-                let starred = context.inoink.store().and_then(|s| s.effective(id, &inoink::model::Membership::Starred).ok()).unwrap_or(false);
-                let title = self.article_title(context);
-                let switch = self.article.as_ref().and_then(|a| {
-                    let row = context.inoink.store().and_then(|s| s.discussion(id).ok().flatten())?;
-                    Some((a.kind, if row.fetched == 0 { None } else { Some(row.comment_count) }))
-                });
-                ArticleBar::new(bar_rect, id, title, starred, switch, context)
-            };
-            let separator = Filler::new(rect![self.rect.min.x, self.rect.min.y + small_height - small_thickness, self.rect.max.x, self.rect.min.y + small_height + big_thickness], BLACK);
+            let Some((bar, separator)) = self.article_bar(self.rect, context) else { return };
             rq.add(RenderData::new(bar.id(), *bar.rect(), UpdateMode::Gui));
             rq.add(RenderData::new(separator.id(), *separator.rect(), UpdateMode::Gui));
             self.children.insert(0, Box::new(bar) as Box<dyn View>);
             self.children.insert(1, Box::new(separator) as Box<dyn View>);
-            if self.article.is_some() {
-                let (has_prev, has_next) = (self.is_article() && self.queue_titles.0.is_some(), self.is_article() && self.queue_titles.1.is_some());
-                let footer = ArticleFooter::new(rect![self.rect.min.x, self.rect.max.y - small_height, self.rect.max.x, self.rect.max.y], self.footer_text(context), has_prev, has_next);
-                rq.add(RenderData::new(footer.id(), *footer.rect(), UpdateMode::Gui));
-                self.children.push(Box::new(footer) as Box<dyn View>);
+        }
+        let visible = self.article_bars_visible();
+        let new_footer = self.footer_rect();
+        let dy = new_footer.min.y - old_footer.min.y;
+        let start = self.bottom_chrome_start();
+        for child in self.children.iter_mut().skip(start) {
+            if child.is::<Filler>() || child.is::<SearchBar>() || child.is::<ResultsBar>() || child.is::<Keyboard>() {
+                let old = *child.rect();
+                child.resize(old + pt!(0, dy), hub, rq, context);
+                if child.is::<Keyboard>() {
+                    context.kb_rect = *child.rect();
+                }
+                let mut dirty = old;
+                dirty.absorb(child.rect());
+                rq.add(RenderData::expose(dirty, UpdateMode::Gui));
             }
+        }
+        if let Some(index) = locate_by_id(self, ViewId::TextPanel) {
+            let old = *self.child(index).rect();
+            let panel = crate::view::inoink::text_panel::TextPanel::new(
+                Self::text_panel_rect(self.interaction_content_rect()), self.text_state(context), &context.settings.reader);
+            let mut dirty = old;
+            dirty.absorb(panel.rect());
+            self.children[index] = Box::new(panel);
+            rq.add(RenderData::expose(dirty, UpdateMode::Gui));
+        }
+        if let Some(index) = locate_by_id(self, ViewId::ArticleFooter) {
+            self.child_mut(index).downcast_mut::<ArticleFooter>().unwrap().set_controls(visible, new_footer);
+            let mut dirty = old_footer;
+            dirty.absorb(&new_footer);
+            rq.add(RenderData::expose(dirty, UpdateMode::Gui));
         }
     }
 
-    /// A thin progress indicator along the bottom edge of an article: one segment per page while
-    /// they fit across the screen, otherwise a hairline track with the part read in black and a
-    /// dot where you are.
-    fn render_progress(&self, fb: &mut dyn Framebuffer, clip: &Rectangle, fonts: &mut Fonts) {
+    fn article_bar(&self, rect: Rectangle, context: &mut Context) -> Option<(ArticleBar, Filler)> {
         let dpi = CURRENT_DEVICE.dpi;
-        let labels = self.queue_titles_always && (self.queue_titles.0.is_some() || self.queue_titles.1.is_some());
-        let pad = if labels { self.rect.width() as i32 * 3 / 8 } else { self.rect.width() as i32 / 12 };
-        let bottom = self.rect.max.y - scale_by_dpi(24.0, dpi) as i32;
-        let thick = scale_by_dpi(5.0, dpi).max(2.0) as i32;
-        let x0 = self.rect.min.x + pad;
-        let x1 = self.rect.max.x - pad;
-        let area = if labels {
-            rect![self.rect.min.x, bottom - thick * 4, self.rect.max.x, bottom + thick * 4]
+        let thickness = scale_by_dpi(THICKNESS_MEDIUM, dpi) as i32;
+        let (small_thickness, big_thickness) = halves(thickness);
+        let small_height = scale_by_dpi(SMALL_BAR_HEIGHT, dpi) as i32;
+        let bar_rect = rect![rect.min.x, rect.min.y, rect.max.x, rect.min.y + small_height - small_thickness];
+        let bar = if let Some(url) = &self.web {
+            ArticleBar::for_web(bar_rect, crate::view::inoink::actions::link_host(url))
         } else {
-            rect![x0 - thick * 2, bottom - thick * 2, x1 + thick * 2, bottom + thick * 2]
+            let id = self.article.as_ref()?.id;
+            let starred = context.inoink.store().and_then(|s| s.effective(id, &inoink::model::Membership::Starred).ok()).unwrap_or(false);
+            let title = self.article_title(context);
+            let switch = self.article.as_ref().and_then(|a| {
+                let row = context.inoink.store().and_then(|s| s.discussion(id).ok().flatten())?;
+                Some((a.kind, if row.fetched == 0 { None } else { Some(row.comment_count) }))
+            });
+            ArticleBar::new(bar_rect, id, title, starred, switch, context)
         };
-        if !area.overlaps(clip) {
-            return;
-        }
-        if labels {
-            let edge = scale_by_dpi(24.0, dpi) as i32;
-            let gap = scale_by_dpi(16.0, dpi) as i32;
-            let font = crate::font::font_from_style(fonts, &crate::font::LIST_META, dpi);
-            let x_height = font.x_heights.0 as i32;
-            if let Some(title) = self.queue_titles.0.as_ref() {
-                let mut x = self.rect.min.x + edge;
-                if let Some(pixmap) = crate::view::icon::ICONS_PIXMAPS.get("angle-left-small") {
-                    fb.draw_blended_pixmap(pixmap, pt!(x, bottom - pixmap.height as i32 / 2), BLACK);
-                    x += pixmap.width as i32 + gap;
-                }
-                let plan = font.plan(title, Some((x0 - gap - x).max(0)), None);
-                font.render(fb, BLACK, &plan, pt!(x, bottom + x_height / 2));
-            }
-            if let Some(title) = self.queue_titles.1.as_ref() {
-                let mut x_end = self.rect.max.x - edge;
-                if let Some(pixmap) = crate::view::icon::ICONS_PIXMAPS.get("angle-right-small") {
-                    fb.draw_blended_pixmap(pixmap, pt!(x_end - pixmap.width as i32, bottom - pixmap.height as i32 / 2), BLACK);
-                    x_end -= pixmap.width as i32 + gap;
-                }
-                let plan = font.plan(title, Some((x_end - (x1 + gap)).max(0)), None);
-                font.render(fb, BLACK, &plan, pt!(x_end - plan.width, bottom + x_height / 2));
-            }
-        }
-        let (current, total) = self.page_pos.unwrap_or((0, 0));
-        crate::view::inoink::page_progress::draw(fb, x0, x1, bottom, current, total, self.progress, true, dpi);
+        let separator = Filler::new(rect![rect.min.x, rect.min.y + small_height - small_thickness, rect.max.x, rect.min.y + small_height + big_thickness], BLACK);
+        Some((bar, separator))
     }
 
-    /// "42% \u{b7} 4 min left \u{b7} Read later 3 of 12".
-    fn footer_text(&self, context: &Context) -> String {
-        let Some(binding) = self.article.as_ref() else { return String::new() };
+    fn resize_inoink_chrome(&mut self, rect: Rectangle, _old_content: Rectangle, content: Rectangle, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
+        use crate::view::inoink::text_panel::TextPanel;
+
+        self.children.retain(|child| !child.is::<Menu>());
+        if let Some(index) = locate::<ArticleBar>(self) {
+            if let Some((bar, separator)) = self.article_bar(rect, context) {
+                self.children[index] = Box::new(bar);
+                self.children[index + 1] = Box::new(separator);
+            }
+        }
+        let new_footer = self.footer_rect_for(rect);
+        let mut interaction = content;
+        interaction.max.y = interaction.max.y.min(new_footer.min.y);
+        if let Some(index) = locate_by_id(self, ViewId::TextPanel) {
+            let panel = TextPanel::new(Self::text_panel_rect(interaction), self.text_state(context), &context.settings.reader);
+            self.children[index] = Box::new(panel);
+        }
+        // Rotation replaces the sliders, so any in-flight drag no longer owns the page.
+        self.live_text = None;
+        let bottom_start = self.bottom_chrome_start();
+        let old_interaction = self.interaction_content_rect();
+        let dy = interaction.max.y - old_interaction.max.y;
+        let keyboard_index = locate::<Keyboard>(self);
+        let mut dy_above_keyboard = dy;
+        if let Some(i) = keyboard_index {
+            // Reset the nominal height, then let the keyboard fit its keys to the width.
+            let dpi = CURRENT_DEVICE.dpi;
+            let height = 3 * scale_by_dpi(BIG_BAR_HEIGHT, dpi) as i32 - scale_by_dpi(THICKNESS_MEDIUM, dpi) as i32;
+            let child = &mut self.children[i];
+            let old = *child.rect();
+            child.resize(rect![rect.min.x, old.max.y + dy - height, rect.max.x, old.max.y + dy], hub, rq, context);
+            context.kb_rect = *child.rect();
+            dy_above_keyboard = child.rect().min.y - old.min.y;
+        }
+        for (i, child) in self.children.iter_mut().enumerate().skip(bottom_start) {
+            if child.is::<ArticleFooter>() {
+                child.resize(new_footer, hub, rq, context);
+            } else if child.is::<Filler>() || child.is::<SearchBar>() || child.is::<ResultsBar>() {
+                let dy = if keyboard_index.is_some_and(|k| i < k) { dy_above_keyboard } else { dy };
+                let old = *child.rect();
+                child.resize(rect![rect.min.x, old.min.y + dy, rect.max.x, old.max.y + dy], hub, rq, context);
+            } else if !child.is::<Keyboard>() && !child.is::<TextPanel>() {
+                child.resize(rect, hub, rq, context);
+            }
+        }
+    }
+
+    fn footer_status(&self, context: &Context) -> FooterStatus {
+        let Some(binding) = self.article.as_ref() else {
+            let primary = self.page_pos.map_or_else(|| "Page 1".to_string(), |(p, n)| format!("Page {} of {n}", p + 1));
+            let progress = self.page_pos.map(|(p, n)| (p, n, (p + 1) as f32 / n.max(1) as f32));
+            return FooterStatus { primary, progress, ..FooterStatus::default() };
+        };
         let pct = (self.progress * 100.0).round() as usize;
-        let mut parts = vec![format!("{pct}%")];
-        if binding.kind == crate::view::inoink::actions::DocKind::Article {
+        let mut primary = format!("{pct}%");
+        let is_article = self.is_article();
+        let queue = if is_article {
             let words = context.inoink.store().and_then(|s| s.words(binding.id).ok()).unwrap_or(0);
             if words > 0 {
-                parts.push(inoink::content::format_time_left((words as f32 * (1.0 - pct as f32 / 100.0)) as u32));
+                let time = inoink::content::format_time_left((words as f32 * (1.0 - pct as f32 / 100.0)) as u32);
+                primary.push_str(&format!(" · {time}"));
             }
+            context.inoink.queue.as_ref().and_then(|q| {
+                q.position(binding.id).map(|(i, n)| (q.label.clone(), format!("{i} of {n}")))
+            })
+        } else {
+            None
+        };
+        let (current, total) = self.page_pos.unwrap_or_default();
+        FooterStatus {
+            primary,
+            queue,
+            progress: Some((current, total, self.progress)),
+            previous: is_article && self.queue_titles.0.is_some(),
+            next: is_article && self.queue_titles.1.is_some(),
+            titles: self.footer_options.neighbor_titles.then(|| self.queue_titles.clone()),
         }
-        if let Some(q) = context.inoink.queue.as_ref() {
-            if let Some((i, n)) = q.position(binding.id) {
-                parts.push(format!("{} {} of {}", q.label, i, n));
-            }
+    }
+
+    /// Returns the dirty footer if its rendered status changed.
+    fn refresh_footer(&mut self, context: &Context) -> Option<(Id, Rectangle)> {
+        let status = self.footer_status(context);
+        if let Some(index) = locate_by_id(self, ViewId::ArticleFooter) {
+            let footer = self.child_mut(index).downcast_mut::<ArticleFooter>().unwrap();
+            return footer.update(status).then(|| (footer.id(), *footer.rect()));
         }
-        parts.join(" \u{b7} ")
+        let footer = ArticleFooter::new(self.footer_rect(), self.is_article(), self.article_bars_visible(), status);
+        let dirty = (footer.id(), *footer.rect());
+        self.children.insert(0, Box::new(footer));
+        Some(dirty)
     }
 
     fn toggle_article_menu(&mut self, rect: Rectangle, rq: &mut RenderQueue, context: &mut Context) {
@@ -3331,7 +3506,7 @@ impl Reader {
         self.children.push(Box::new(menu) as Box<dyn View>);
     }
 
-    fn toggle_text_panel(&mut self, enable: Option<bool>, rq: &mut RenderQueue, context: &mut Context) {
+    fn toggle_text_panel(&mut self, enable: Option<bool>, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         use crate::view::inoink::text_panel::TextPanel;
         if let Some(index) = locate_by_id(self, ViewId::TextPanel) {
             if let Some(true) = enable {
@@ -3348,17 +3523,23 @@ impl Reader {
             rq.add(RenderData::expose(*self.child(index).rect(), UpdateMode::Gui));
             self.children.remove(index);
         }
-        self.toggle_article_bar(Some(false), rq, context);
-        let height = crate::view::inoink::text_panel::panel_height(CURRENT_DEVICE.dpi);
-        let rect = rect![self.rect.min.x, self.rect.max.y - height, self.rect.max.x, self.rect.max.y];
+        self.toggle_article_bar(Some(false), hub, rq, context);
         let state = self.text_state(context);
         // The cards and the font row show each family in its own face.
         let families: Vec<String> = state.presets.iter().map(|p| p.font_family.clone())
                                          .chain(std::iter::once(state.text.font_family.clone())).collect();
         context.fonts.load_reading_faces(families.iter().map(String::as_str), &context.settings.reader.font_path);
-        let panel = TextPanel::new(rect, state, &context.settings.reader);
+        let panel = TextPanel::new(Self::text_panel_rect(self.interaction_content_rect()), state, &context.settings.reader);
         rq.add(RenderData::new(panel.id(), *panel.rect(), UpdateMode::Gui));
-        self.children.push(Box::new(panel) as Box<dyn View>);
+        // The panel closes on outside taps, but the persistent footer stays usable.
+        // Menus and prompts opened on top of both still get first refusal.
+        let index = locate_by_id(self, ViewId::ArticleFooter).unwrap_or(self.children.len());
+        self.children.insert(index, Box::new(panel));
+    }
+
+    fn text_panel_rect(content: Rectangle) -> Rectangle {
+        let height = crate::view::inoink::text_panel::panel_height(CURRENT_DEVICE.dpi);
+        rect![content.min.x, (content.max.y - height).max(content.min.y), content.max.x, content.max.y]
     }
 
     /// Queues a live reflow for a dragged slider's value (see `LiveText`).
@@ -3595,7 +3776,7 @@ impl Reader {
         for chunk in &self.chunks {
             let (links, _) = self.doc.lock().ok().and_then(|mut doc| doc.links(Location::Exact(chunk.location))).unwrap_or((Vec::new(), 0));
             for link in links {
-                let rect = (link.rect * chunk.scale).to_rect() - chunk.frame.min + chunk.position;
+                let Some(rect) = self.visible_bound(chunk, link.rect) else { continue };
                 let d = pt.rdist2(&rect);
                 if d < dmax && d < dmin {
                     dmin = d;
@@ -3630,22 +3811,13 @@ impl Reader {
         }
     }
 
-    fn toggle_link_menu(&mut self, url: String, rect: Rectangle, rq: &mut RenderQueue, context: &mut Context) {
-        use crate::view::inoink::actions::InoInkEntry;
+    fn toggle_link_menu(&mut self, url: String, offer_open: bool, rect: Rectangle, rq: &mut RenderQueue, context: &mut Context) {
         if let Some(index) = locate_by_id(self, ViewId::LinkMenu) {
             rq.add(RenderData::expose(*self.child(index).rect(), UpdateMode::Gui));
             self.children.remove(index);
             return;
         }
-        let host = url.split('/').nth(2).unwrap_or(&url).to_string();
-        let e = |i: InoInkEntry| EntryId::InoInk(i);
-        let entries = vec![
-            EntryKind::Message(host, None),
-            EntryKind::Command("Open in reading view".to_string(), e(InoInkEntry::OpenLink(url.clone()))),
-            EntryKind::Command("Show QR code".to_string(), e(InoInkEntry::ShowQr(url.clone()))),
-            EntryKind::Command("Send to Karakeep".to_string(), e(InoInkEntry::ShareLink(url.clone(), String::new()))),
-            EntryKind::Command("Follow in Inoreader".to_string(), e(InoInkEntry::SubscribeUrl(url))),
-        ];
+        let entries = crate::view::inoink::actions::link_menu_entries(&url, offer_open);
         let menu = Menu::new(rect, ViewId::LinkMenu, MenuKind::Contextual, entries, context);
         rq.add(RenderData::new(menu.id(), *menu.rect(), UpdateMode::Gui));
         self.children.push(Box::new(menu) as Box<dyn View>);
@@ -3709,12 +3881,12 @@ impl Reader {
         })
     }
 
-    /// The page shown (0-based) and the page count, for articles.
     /// The location of the page shown (a text offset in articles).
     pub fn location(&self) -> usize {
         self.current_page
     }
 
+    /// The page shown (0-based) and page count for an InoInk reader.
     pub fn page_position(&self) -> Option<(usize, usize)> {
         self.page_pos
     }
@@ -3908,8 +4080,9 @@ impl Reader {
     fn inoink_input(&mut self, evt: &Event, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) -> Option<bool> {
         use crate::view::inoink::actions::InoInkEntry;
         let article = self.article.is_some();
+        let content = self.interaction_content_rect();
         match *evt {
-            Event::Gesture(GestureEvent::Tap(c)) if self.rect.includes(c) => {
+            Event::Gesture(GestureEvent::Tap(c)) if content.includes(c) => {
                 if self.focus.is_some() {
                     return Some(true);
                 }
@@ -3930,8 +4103,8 @@ impl Reader {
                         return Some(true);
                     }
                 }
-                let x = c.x - self.rect.min.x;
-                let w = self.rect.width() as i32;
+                let x = c.x - content.min.x;
+                let w = content.width() as i32;
                 if x < w / 3 {
                     self.go_to_neighbor(CycleDir::Previous, hub, rq, context);
                 } else if x >= 2 * w / 3 {
@@ -3941,7 +4114,7 @@ impl Reader {
                 }
                 Some(true)
             }
-            Event::Gesture(GestureEvent::HoldFingerShort(c, _)) if self.rect.includes(c) => {
+            Event::Gesture(GestureEvent::HoldFingerShort(c, _)) if content.includes(c) => {
                 if let Some(r) = self.return_rect().filter(|r| r.includes(c)) {
                     // Hold: stay here and forget the way back.
                     self.history.clear();
@@ -3952,7 +4125,7 @@ impl Reader {
                 }
                 if let Some(link) = self.link_at(c).filter(|l| l.text.starts_with("http:") || l.text.starts_with("https:")) {
                     let radius = scale_by_dpi(24.0, CURRENT_DEVICE.dpi) as i32;
-                    self.toggle_link_menu(link.text, Rectangle::from_disk(c, radius), rq, context);
+                    self.toggle_link_menu(link.text, true, Rectangle::from_disk(c, radius), rq, context);
                     return Some(true);
                 }
                 if article {
@@ -3970,9 +4143,9 @@ impl Reader {
             Event::Gesture(GestureEvent::Swipe { dir: Dir::North | Dir::South, start, end })
             | Event::Gesture(GestureEvent::SlantedSwipe { start, end, .. })
             | Event::Gesture(GestureEvent::Arrow { start, end, .. })
-                if self.rect.includes(start) && self.is_article() && self.view_port.zoom_mode == ZoomMode::FitToPage => {
+                if content.includes(start) && self.is_article() && self.view_port.zoom_mode == ZoomMode::FitToPage => {
                 let (dx, dy) = (end.x - start.x, end.y - start.y);
-                if self.focus.is_none() && dy.abs() > dx.abs() && dy.abs() >= self.rect.height() as i32 / 5 {
+                if self.focus.is_none() && dy.abs() > dx.abs() && dy.abs() >= self.content_rect().height() as i32 / 5 {
                     // Natural buttons: swiping up is "next"; Inverted swaps it.
                     let next_is_up = context.settings.button_scheme != ButtonScheme::Inverted;
                     self.go_to_article(if (dy < 0) == next_is_up { CycleDir::Next } else { CycleDir::Previous }, hub, rq, context);
@@ -4002,7 +4175,7 @@ impl Reader {
             }
             Event::ToggleNear(ViewId::LinkMenu, rect) => {
                 if let Some(url) = self.web.clone() {
-                    self.toggle_link_menu(url, rect, rq, context);
+                    self.toggle_link_menu(url, false, rect, rq, context);
                 }
                 Some(true)
             }
@@ -4038,8 +4211,9 @@ impl Reader {
                     Some(true)
                 }
                 InoInkEntry::ShowQr(u) => {
-                    let u = u.clone();
-                    self.show_qr(&u, hub, rq, context);
+                    if crate::view::inoink::actions::handoff_url(u).is_some() {
+                        self.show_qr(u, hub, rq, context);
+                    }
                     Some(true)
                 }
                 InoInkEntry::ExportHighlights(format) => {
@@ -4060,13 +4234,6 @@ impl Reader {
                     }
                     Some(true)
                 }
-                InoInkEntry::ShareLink(u, t) => {
-                    let msg = match crate::view::inoink::actions::share_url(context, u, t) {
-                        Ok(m) | Err(m) => m,
-                    };
-                    self.notify(&msg, hub, rq, context);
-                    Some(true)
-                }
                 InoInkEntry::ShareArticle => {
                     let id = self.article.as_ref().map(|a| a.id);
                     let rec = id.and_then(|id| context.inoink.store().and_then(|s| s.article_record(id).ok().flatten()));
@@ -4079,15 +4246,10 @@ impl Reader {
                     self.notify(&msg, hub, rq, context);
                     Some(true)
                 }
-                InoInkEntry::SubscribeUrl(u) => {
-                    let msg = match crate::view::inoink::manage::apply(context, &InoInkEntry::Subscribe, Some(u)) {
-                        Ok(m) => m.unwrap_or_else(|| "Following".to_string()),
-                        Err(m) => m,
-                    };
+                _ => crate::view::inoink::actions::apply_link_action(context, e).map(|msg| {
                     self.notify(&msg, hub, rq, context);
-                    Some(true)
-                }
-                _ => None,
+                    true
+                }),
             },
             _ => None,
         }
@@ -4098,13 +4260,116 @@ impl Reader {
         for chunk in &self.chunks {
             let (images, _) = self.doc.lock().ok().and_then(|mut doc| doc.image_sources(Location::Exact(chunk.location))).unwrap_or((Vec::new(), 0));
             for img in images {
-                let rect = (img.rect * chunk.scale).to_rect() - chunk.frame.min + chunk.position;
+                let Some(rect) = self.visible_bound(chunk, img.rect) else { continue };
                 if rect.includes(pt) {
                     return self.info.file.path.parent().map(|root| root.join(&img.text));
                 }
             }
         }
         None
+    }
+
+    fn selection_point(&self, mut point: Point) -> (Point, bool) {
+        let snap = self.footer_options.enabled && self.footer_rect().includes(point);
+        if snap {
+            point.y = self.interaction_content_rect().max.y - 1;
+        }
+        (point, snap)
+    }
+
+    fn extend_selection(&mut self, position: Point, snap: bool, rq: &mut RenderQueue) {
+        let mut nearest_word = None;
+        let mut dmin = u32::MAX;
+        let dmax = if snap { u32::MAX } else {
+            (scale_by_dpi(RECT_DIST_JITTER, CURRENT_DEVICE.dpi) as i32).pow(2) as u32
+        };
+        let mut rects = Vec::new();
+
+        for chunk in &self.chunks {
+            for word in &self.text[&chunk.location] {
+                let Some(rect) = self.visible_bound(chunk, word.rect) else { continue };
+                rects.push((rect, word.location));
+                let d = position.rdist2(&rect);
+                if d < dmax && d < dmin {
+                    dmin = d;
+                    nearest_word = Some(word.clone());
+                }
+            }
+        }
+
+        let selection = self.selection.as_mut().unwrap();
+
+        if let Some(word) = nearest_word {
+            let old_start = selection.start;
+            let old_end = selection.end;
+            let (start, end) = word.location.min_max(selection.anchor);
+
+            if start == old_start && end == old_end {
+                return;
+            }
+
+            let (start_low, start_high) = old_start.min_max(start);
+            let (end_low, end_high) = old_end.min_max(end);
+
+            if start_low != start_high {
+                if let Some(mut i) = rects.iter().position(|(_, loc)| *loc == start_low) {
+                    let mut rect = rects[i].0;
+                    while i + 1 < rects.len() && rects[i].1 < start_high {
+                        let next_rect = rects[i+1].0;
+                        if rect.max.y.min(next_rect.max.y) - rect.min.y.max(next_rect.min.y) >
+                           rect.height().min(next_rect.height()) as i32 / 2 {
+                            if rects[i+1].1 == start_high {
+                                if rect.min.x < next_rect.min.x {
+                                    rect.max.x = next_rect.min.x;
+                                } else {
+                                    rect.min.x = next_rect.max.x;
+                                }
+                                rect.min.y = rect.min.y.min(next_rect.min.y);
+                                rect.max.y = rect.max.y.max(next_rect.max.y);
+                            } else {
+                                rect.absorb(&next_rect);
+                            }
+                        } else {
+                            rq.add(RenderData::new(self.id, rect, UpdateMode::Fast));
+                            rect = next_rect;
+                        }
+                        i += 1;
+                    }
+                    rq.add(RenderData::new(self.id, rect, UpdateMode::Fast));
+                }
+            }
+
+            if end_low != end_high {
+                if let Some(mut i) = rects.iter().rposition(|(_, loc)| *loc == end_high) {
+                    let mut rect = rects[i].0;
+                    while i > 0 && rects[i].1 > end_low {
+                        let prev_rect = rects[i-1].0;
+                        if rect.max.y.min(prev_rect.max.y) - rect.min.y.max(prev_rect.min.y) >
+                           rect.height().min(prev_rect.height()) as i32 / 2 {
+                            if rects[i-1].1 == end_low {
+                                if rect.min.x > prev_rect.min.x {
+                                    rect.min.x = prev_rect.max.x;
+                                } else {
+                                    rect.max.x = prev_rect.min.x;
+                                }
+                                rect.min.y = rect.min.y.min(prev_rect.min.y);
+                                rect.max.y = rect.max.y.max(prev_rect.max.y);
+                            } else {
+                                rect.absorb(&prev_rect);
+                            }
+                        } else {
+                            rq.add(RenderData::new(self.id, rect, UpdateMode::Fast));
+                            rect = prev_rect;
+                        }
+                        i -= 1;
+                    }
+                    rq.add(RenderData::new(self.id, rect, UpdateMode::Fast));
+                }
+            }
+
+            selection.start = start;
+            selection.end = end;
+        }
     }
 
     fn scale_page(&mut self, center: Point, factor: f32, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
@@ -4126,8 +4391,8 @@ impl Reader {
             let frame = self.cache[&chunk.location].frame;
             self.current_page = chunk.location;
             self.view_port.page_offset = Point::from(factor * Vec2::from(center - chunk.position + chunk.frame.min - frame.min)) -
-                                         pt!(self.rect.width() as i32 / 2 - smw,
-                                             self.rect.height() as i32 / 2 - smw);
+                                         pt!(self.content_rect().width() as i32 / 2 - smw,
+                                             self.content_rect().height() as i32 / 2 - smw);
 
             self.set_zoom_mode(ZoomMode::Custom(current_factor * factor), false, hub, rq, context);
         }
@@ -4137,6 +4402,14 @@ impl Reader {
 impl View for Reader {
     fn handle_event(&mut self, evt: &Event, hub: &Hub, _bus: &mut Bus, rq: &mut RenderQueue, context: &mut Context) -> bool {
         self.checkpoint_position(context);
+        let content = self.interaction_content_rect();
+        // The midpoint can be in the document even when one contact began in the footer.
+        if self.footer_options.enabled && matches!(*evt,
+            Event::Gesture(GestureEvent::Pinch { starts: Some(starts), .. } | GestureEvent::Spread { starts: Some(starts), .. }
+                | GestureEvent::Rotate { starts: Some(starts), .. })
+                if starts.into_iter().any(|p| !content.includes(p))) {
+            return true;
+        }
         if self.article.is_some() || self.web.is_some() {
             if let Some(handled) = self.inoink_input(evt, hub, rq, context) {
                 return handled;
@@ -4230,7 +4503,7 @@ impl View for Reader {
                 hub.send(Event::Select(EntryId::Rotate(n))).ok();
                 true
             },
-            Event::Gesture(GestureEvent::Swipe { dir, start, end }) if self.rect.includes(start) => {
+            Event::Gesture(GestureEvent::Swipe { dir, start, end }) if content.includes(start) => {
                 match self.view_port.zoom_mode {
                     ZoomMode::FitToPage | ZoomMode::FitToWidth => {
                         match dir {
@@ -4248,39 +4521,39 @@ impl View for Reader {
                 }
                 true
             },
-            Event::Gesture(GestureEvent::SlantedSwipe { start, end, .. }) if self.rect.includes(start) => {
+            Event::Gesture(GestureEvent::SlantedSwipe { start, end, .. }) if content.includes(start) => {
                 if let ZoomMode::Custom(_) = self.view_port.zoom_mode {
                     self.directional_scroll(start - end, hub, rq, context);
                 }
                 true
             },
-            Event::Gesture(GestureEvent::Spread { axis: Axis::Horizontal, center, .. }) if self.rect.includes(center) => {
+            Event::Gesture(GestureEvent::Spread { axis: Axis::Horizontal, center, .. }) if content.includes(center) => {
                 if !self.reflowable {
                     self.set_zoom_mode(ZoomMode::FitToWidth, true, hub, rq, context);
                 }
                 true
 
             },
-            Event::Gesture(GestureEvent::Pinch { axis: Axis::Horizontal, center, .. }) if self.rect.includes(center) => {
+            Event::Gesture(GestureEvent::Pinch { axis: Axis::Horizontal, center, .. }) if content.includes(center) => {
                 self.set_zoom_mode(ZoomMode::FitToPage, true, hub, rq, context);
                 true
             },
-            Event::Gesture(GestureEvent::Spread { axis: Axis::Vertical, center, .. }) if self.rect.includes(center) => {
+            Event::Gesture(GestureEvent::Spread { axis: Axis::Vertical, center, .. }) if content.includes(center) => {
                 if !self.reflowable {
                     self.set_scroll_mode(ScrollMode::Screen, hub, rq, context);
                 }
                 true
 
             },
-            Event::Gesture(GestureEvent::Pinch { axis: Axis::Vertical, center, .. }) if self.rect.includes(center) => {
+            Event::Gesture(GestureEvent::Pinch { axis: Axis::Vertical, center, .. }) if content.includes(center) => {
                 if !self.reflowable {
                     self.set_scroll_mode(ScrollMode::Page, hub, rq, context);
                 }
                 true
             },
-            Event::Gesture(GestureEvent::Spread { axis: Axis::Diagonal, center, factor }) |
-            Event::Gesture(GestureEvent::Pinch { axis: Axis::Diagonal, center, factor }) if factor.is_finite() &&
-                                                                                            self.rect.includes(center) => {
+            Event::Gesture(GestureEvent::Spread { axis: Axis::Diagonal, center, factor, .. }) |
+            Event::Gesture(GestureEvent::Pinch { axis: Axis::Diagonal, center, factor, .. }) if factor.is_finite() &&
+                                                                                            content.includes(center) => {
                 self.scale_page(center, factor, hub, rq, context);
                 true
             },
@@ -4394,105 +4667,21 @@ impl View for Reader {
                 true
             },
             Event::Device(DeviceEvent::Finger { position, status: FingerStatus::Motion, id, .. }) if self.state == State::Selection(id) => {
-                let mut nearest_word = None;
-                let mut dmin = u32::MAX;
-                let dmax = (scale_by_dpi(RECT_DIST_JITTER, CURRENT_DEVICE.dpi) as i32).pow(2) as u32;
-                let mut rects = Vec::new();
-
-                for chunk in &self.chunks {
-                    for word in &self.text[&chunk.location] {
-                        let rect = (word.rect * chunk.scale).to_rect() - chunk.frame.min + chunk.position;
-                        rects.push((rect, word.location));
-                        let d = position.rdist2(&rect);
-                        if d < dmax && d < dmin {
-                            dmin = d;
-                            nearest_word = Some(word.clone());
-                        }
-                    }
-                }
-
-                let selection = self.selection.as_mut().unwrap();
-
-                if let Some(word) = nearest_word {
-                    let old_start = selection.start;
-                    let old_end = selection.end;
-                    let (start, end) = word.location.min_max(selection.anchor);
-
-                    if start == old_start && end == old_end {
-                        return true;
-                    }
-
-                    let (start_low, start_high) = old_start.min_max(start);
-                    let (end_low, end_high) = old_end.min_max(end);
-
-                    if start_low != start_high {
-                        if let Some(mut i) = rects.iter().position(|(_, loc)| *loc == start_low) {
-                            let mut rect = rects[i].0;
-                            while rects[i].1 < start_high {
-                                let next_rect = rects[i+1].0;
-                                if rect.max.y.min(next_rect.max.y) - rect.min.y.max(next_rect.min.y) >
-                                   rect.height().min(next_rect.height()) as i32 / 2 {
-                                    if rects[i+1].1 == start_high {
-                                        if rect.min.x < next_rect.min.x {
-                                            rect.max.x = next_rect.min.x;
-                                        } else {
-                                            rect.min.x = next_rect.max.x;
-                                        }
-                                        rect.min.y = rect.min.y.min(next_rect.min.y);
-                                        rect.max.y = rect.max.y.max(next_rect.max.y);
-                                    } else {
-                                        rect.absorb(&next_rect);
-                                    }
-                                } else {
-                                    rq.add(RenderData::new(self.id, rect, UpdateMode::Fast));
-                                    rect = next_rect;
-                                }
-                                i += 1;
-                            }
-                            rq.add(RenderData::new(self.id, rect, UpdateMode::Fast));
-                        }
-                    }
-
-                    if end_low != end_high {
-                        if let Some(mut i) = rects.iter().rposition(|(_, loc)| *loc == end_high) {
-                            let mut rect = rects[i].0;
-                            while rects[i].1 > end_low {
-                                let prev_rect = rects[i-1].0;
-                                if rect.max.y.min(prev_rect.max.y) - rect.min.y.max(prev_rect.min.y) >
-                                   rect.height().min(prev_rect.height()) as i32 / 2 {
-                                    if rects[i-1].1 == end_low {
-                                        if rect.min.x > prev_rect.min.x {
-                                            rect.min.x = prev_rect.max.x;
-                                        } else {
-                                            rect.max.x = prev_rect.min.x;
-                                        }
-                                        rect.min.y = rect.min.y.min(prev_rect.min.y);
-                                        rect.max.y = rect.max.y.max(prev_rect.max.y);
-                                    } else {
-                                        rect.absorb(&prev_rect);
-                                    }
-                                } else {
-                                    rq.add(RenderData::new(self.id, rect, UpdateMode::Fast));
-                                    rect = prev_rect;
-                                }
-                                i -= 1;
-                            }
-                            rq.add(RenderData::new(self.id, rect, UpdateMode::Fast));
-                        }
-                    }
-
-                    selection.start = start;
-                    selection.end = end;
-                }
+                let (position, snap) = self.selection_point(position);
+                self.extend_selection(position, snap, rq);
                 true
             },
             Event::Device(DeviceEvent::Finger { status: FingerStatus::Up, position, id, .. }) if self.state == State::Selection(id) => {
+                let (position, snap) = self.selection_point(position);
+                if snap {
+                    self.extend_selection(position, true, rq);
+                }
                 self.state = State::Idle;
                 let radius = scale_by_dpi(24.0, CURRENT_DEVICE.dpi) as i32;
                 self.toggle_selection_menu(Rectangle::from_disk(position, radius), Some(true), rq, context);
                 true
             },
-            Event::Gesture(GestureEvent::Tap(center)) if self.state == State::AdjustSelection && self.rect.includes(center) => {
+            Event::Gesture(GestureEvent::Tap(center)) if self.state == State::AdjustSelection && content.includes(center) => {
                 let mut found = None;
                 let mut dmin = u32::MAX;
                 let dmax = (scale_by_dpi(RECT_DIST_JITTER, CURRENT_DEVICE.dpi) as i32).pow(2) as u32;
@@ -4500,7 +4689,7 @@ impl View for Reader {
 
                 for chunk in &self.chunks {
                     for word in &self.text[&chunk.location] {
-                        let rect = (word.rect * chunk.scale).to_rect() - chunk.frame.min + chunk.position;
+                        let Some(rect) = self.visible_bound(chunk, word.rect) else { continue };
                         rects.push((rect, word.location));
                         let d = center.rdist2(&rect);
                         if d < dmax && d < dmin {
@@ -4603,7 +4792,7 @@ impl View for Reader {
                 }
                 true
             },
-            Event::Gesture(GestureEvent::Tap(center)) if self.rect.includes(center) => {
+            Event::Gesture(GestureEvent::Tap(center)) if content.includes(center) => {
                 if self.focus.is_some() {
                     return true;
                 }
@@ -4617,7 +4806,7 @@ impl View for Reader {
                                          .and_then(|mut doc| doc.links(Location::Exact(chunk.location)))
                                          .unwrap_or((Vec::new(), 0));
                     for link in links {
-                        let rect = (link.rect * chunk.scale).to_rect() - chunk.frame.min + chunk.position;
+                        let Some(rect) = self.visible_bound(chunk, link.rect) else { continue };
                         let d = center.rdist2(&rect);
                         if d < dmax && d < dmin {
                             dmin = d;
@@ -4689,8 +4878,8 @@ impl View for Reader {
 
                 if let ZoomMode::Custom(_) = self.view_port.zoom_mode {
                     let dx = self.rect.width() as i32 - 2 * self.view_port.margin_width;
-                    let dy = self.rect.height() as i32 - 2 * self.view_port.margin_width;
-                    match Region::from_point(center, self.rect,
+                    let dy = content.height() as i32 - 2 * self.view_port.margin_width;
+                    match Region::from_point(center, content,
                                              context.settings.reader.strip_width,
                                              context.settings.reader.corner_width) {
                         Region::Corner(diag_dir) => {
@@ -4715,7 +4904,7 @@ impl View for Reader {
                     return true;
                 }
 
-                match Region::from_point(center, self.rect,
+                match Region::from_point(center, content,
                                          context.settings.reader.strip_width,
                                          context.settings.reader.corner_width) {
                     Region::Corner(diag_dir) => {
@@ -4798,7 +4987,7 @@ impl View for Reader {
 
                 true
             },
-            Event::Gesture(GestureEvent::HoldFingerShort(center, id)) if self.rect.includes(center) => {
+            Event::Gesture(GestureEvent::HoldFingerShort(center, id)) if content.includes(center) => {
                 if self.focus.is_some() {
                     return true;
                 }
@@ -4819,7 +5008,7 @@ impl View for Reader {
 
                 for chunk in &self.chunks {
                     for word in &self.text[&chunk.location] {
-                        let rect = (word.rect * chunk.scale).to_rect() - chunk.frame.min + chunk.position;
+                        let Some(rect) = self.visible_bound(chunk, word.rect) else { continue };
                         let d = center.rdist2(&rect);
                         if d < dmax && d < dmin {
                             dmin = d;
@@ -4856,7 +5045,7 @@ impl View for Reader {
 
                 true
             },
-            Event::Gesture(GestureEvent::HoldFingerLong(center, _)) if self.rect.includes(center) => {
+            Event::Gesture(GestureEvent::HoldFingerLong(center, _)) if content.includes(center) => {
                 if let Some(text) = self.selected_text() {
                     let query = text.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
                     let language = self.info.language.clone();
@@ -5092,11 +5281,11 @@ impl View for Reader {
                 true
             },
             Event::Toggle(ViewId::TextPanel) if self.article.is_some() => {
-                self.toggle_text_panel(None, rq, context);
+                self.toggle_text_panel(None, hub, rq, context);
                 true
             },
             Event::Close(ViewId::TextPanel) => {
-                self.toggle_text_panel(Some(false), rq, context);
+                self.toggle_text_panel(Some(false), hub, rq, context);
                 true
             },
             Event::Slider(SliderId::ContrastExponent, exponent, FingerStatus::Up) => {
@@ -5559,6 +5748,7 @@ impl View for Reader {
 
     fn render(&self, fb: &mut dyn Framebuffer, rect: Rectangle, fonts: &mut Fonts) {
         fb.draw_rectangle(&rect, WHITE);
+        let Some(rect) = rect.intersection(&self.content_rect()) else { return };
 
         for chunk in &self.chunks {
             let Resource { ref pixmap, scale, .. } = self.cache[&chunk.location];
@@ -5669,7 +5859,6 @@ impl View for Reader {
         }
 
         if self.article.is_some() {
-            self.render_progress(fb, &rect, fonts);
             self.render_running_header(fb, &rect, fonts);
         }
 
@@ -5696,7 +5885,11 @@ impl View for Reader {
         if let Some(index) = locate_by_id(self, ViewId::ArticleEnd) {
             self.children.remove(index);
         }
-        if !self.children.is_empty() {
+        let old_content = self.content_rect();
+        let content = self.footer_options.content_rect(rect);
+        if self.footer_options.enabled {
+            self.resize_inoink_chrome(rect, old_content, content, hub, rq, context);
+        } else if !self.children.is_empty() {
             let dpi = CURRENT_DEVICE.dpi;
             let thickness = scale_by_dpi(THICKNESS_MEDIUM, dpi) as i32;
             let (small_thickness, big_thickness) = halves(thickness);
@@ -5795,14 +5988,14 @@ impl View for Reader {
         match self.view_port.zoom_mode {
             ZoomMode::FitToWidth => {
                 // Apply the scale change.
-                let ratio = (rect.width() as i32 - 2 * self.view_port.margin_width) as f32 /
-                            (self.rect.width() as i32 - 2 * self.view_port.margin_width) as f32;
+                let ratio = (content.width() as i32 - 2 * self.view_port.margin_width) as f32 /
+                            (old_content.width() as i32 - 2 * self.view_port.margin_width) as f32;
                 self.view_port.page_offset.y = (self.view_port.page_offset.y as f32 * ratio) as i32;
             },
             ZoomMode::Custom(_) => {
                 // Keep the center still.
-                self.view_port.page_offset += pt!(self.rect.width() as i32 - rect.width() as i32,
-                                                  self.rect.height() as i32 - rect.height() as i32) / 2;
+                self.view_port.page_offset += pt!(old_content.width() as i32 - content.width() as i32,
+                                                  old_content.height() as i32 - content.height() as i32) / 2;
             },
             _ => (),
         }
@@ -5814,10 +6007,15 @@ impl View for Reader {
                                 .and_then(|r| r.font_size)
                                 .unwrap_or(context.settings.reader.font_size);
             let mut doc = self.doc.lock().unwrap();
-            doc.layout(rect.width(), rect.height(), font_size, CURRENT_DEVICE.dpi);
-            let current_page = self.current_page.min(doc.pages_count() - 1);
-            if let Some(location) = doc.resolve_location(Location::Exact(current_page)) {
+            doc.layout(content.width(), content.height(), font_size, CURRENT_DEVICE.dpi);
+            let anchor = anchor_offset(self.text_anchor, self.current_page);
+            self.pages_count = doc.pages_count();
+            let offset = anchor.min(self.pages_count.saturating_sub(1));
+            if let Some(location) = doc.resolve_location(Location::Exact(offset)) {
                 self.current_page = location;
+            }
+            if self.synthetic {
+                self.text_anchor = Some((anchor, self.current_page));
             }
             self.text.clear();
         }

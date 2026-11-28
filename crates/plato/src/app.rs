@@ -14,6 +14,7 @@ use plato_core::view::{handle_event, process_render_queue, wait_for_all};
 use plato_core::view::common::{locate, locate_by_id, transfer_notifications, overlapping_rectangle};
 use plato_core::view::common::{toggle_input_history_menu, toggle_keyboard_layout_menu};
 use plato_core::view::inoink::light_panel::LightPanel;
+use plato_core::view::inoink::web_page::{apply_page_event, begin_page, web_history_prune_indices, PageView};
 use plato_core::view::menu::{Menu, MenuKind};
 use plato_core::view::dictionary::Dictionary as DictionaryApp;
 use plato_core::view::calculator::Calculator;
@@ -487,6 +488,7 @@ pub fn run() -> Result<(), Error> {
     tx.send(Event::WakeUp).ok();
 
     while let Ok(evt) = rx.recv() {
+        let previous_page = view.downcast_ref::<PageView>().map(View::id);
         match evt {
             Event::Device(de) => {
                 if let DeviceEvent::Finger { id, status, position, .. } = de {
@@ -949,22 +951,24 @@ pub fn run() -> Result<(), Error> {
             },
             Event::OpenWebPage(ref url) => {
                 view.children_mut().retain(|child| !child.is::<Menu>());
-                let why = if context.inoink.handle.is_none() {
-                    Some("Sign in to open links".to_string())
-                } else if !context.online {
-                    Some("Connect to Wi-Fi to open links".to_string())
-                } else {
-                    None
-                };
-                match why {
-                    Some(m) => {
-                        show_notification(view.as_mut(), m, &tx, &mut rq, &mut context);
-                    },
-                    None => {
-                        context.inoink.opening_page = Some(url.clone());
-                        context.inoink.submit(plato_core::inoink::runtime::Command::FetchPage(url.clone()));
-                        show_notification(view.as_mut(), "Loading the page".to_string(), &tx, &mut rq, &mut context);
-                    },
+                let rect = context.fb.rect();
+                let mut frame = begin_page(&mut context, rect, url, &tx, &mut rq);
+                transfer_notifications(view.as_mut(), &mut frame, &mut rq, &mut context);
+                history.push(HistoryItem {
+                    view,
+                    rotation: context.display.rotation,
+                    monochrome: context.fb.monochrome(),
+                    dithered: context.fb.dithered(),
+                });
+                view = Box::new(frame);
+            },
+            Event::WebPage(ref event) => {
+                if let Some(reader) = apply_page_event(view.as_mut(), event, &tx, &mut rq, &mut context) {
+                    view = Box::new(reader);
+                    let views: Vec<_> = history.iter().map(|item| item.view.as_ref()).collect();
+                    for index in web_history_prune_indices(&views, view.as_ref()).into_iter().rev() {
+                        history.remove(index);
+                    }
                 }
             },
             Event::ShowDocument(id, kind) => {
@@ -1013,7 +1017,8 @@ pub fn run() -> Result<(), Error> {
                 let inside = path.canonicalize().ok().zip(context.inoink.cache.root().canonicalize().ok()).is_some_and(|(p, root)| p.starts_with(root));
                 if inside {
                     let iv = ImageView::new(context.fb.rect(), path.clone(), &mut context);
-                    let next_view = Box::new(iv) as Box<dyn View>;
+                    let mut next_view = Box::new(iv) as Box<dyn View>;
+                    transfer_notifications(view.as_mut(), next_view.as_mut(), &mut rq, &mut context);
                     history.push(HistoryItem {
                         view,
                         rotation: context.display.rotation,
@@ -1049,32 +1054,7 @@ pub fn run() -> Result<(), Error> {
                     }
                 }
                 if let plato_core::inoink::runtime::Update::Cycle(rep) = u {
-                    if let Some(m) = plato_core::view::inoink::actions::share_message(rep) {
-                        show_notification(view.as_mut(), m, &tx, &mut rq, &mut context);
-                    }
-                }
-                if let plato_core::inoink::runtime::Update::PageReady(url, r) = u {
-                    if context.inoink.opening_page.as_deref() == Some(url.as_str()) {
-                        context.inoink.opening_page = None;
-                        match r {
-                            Ok(path) => {
-                                if let Some(r) = Reader::new_web(context.fb.rect(), path, url, &tx, &mut context) {
-                                    let mut next_view = Box::new(r) as Box<dyn View>;
-                                    transfer_notifications(view.as_mut(), next_view.as_mut(), &mut rq, &mut context);
-                                    history.push(HistoryItem {
-                                        view,
-                                        rotation: context.display.rotation,
-                                        monochrome: context.fb.monochrome(),
-                                        dithered: context.fb.dithered(),
-                                    });
-                                    view = next_view;
-                                }
-                            },
-                            Err(why) => {
-                                show_notification(view.as_mut(), format!("Could not open the page: {why}"), &tx, &mut rq, &mut context);
-                            },
-                        }
-                    }
+                    plato_core::view::inoink::actions::notify_cycle_results(view.as_mut(), rep, &tx, &mut rq, &mut context);
                 }
                 if let plato_core::inoink::runtime::Update::CacheFailed(id, _) = u {
                     if context.inoink.opening.is_some_and(|(open, _)| open == *id) {
@@ -1193,7 +1173,11 @@ pub fn run() -> Result<(), Error> {
                 });
                 view = next_view;
             },
+            Event::Back if view.downcast_mut::<PageView>().is_some_and(|page| page.dismiss_qr(&mut rq)) => (),
             Event::Back => {
+                if let Some(page) = view.downcast_mut::<PageView>() {
+                    page.cancel(&context);
+                }
                 if let Some(item) = history.pop() {
                     view = item.view;
                     if item.monochrome != context.fb.monochrome() {
@@ -1346,6 +1330,13 @@ pub fn run() -> Result<(), Error> {
             _ => {
                 handle_event(view.as_mut(), &evt, &tx, &mut bus, &mut rq, &mut context);
             },
+        }
+
+        // A navigation pushed over a PageView abandons that attempt too.
+        if let Some(previous) = previous_page {
+            if let Some(page) = history.last_mut().and_then(|item| item.view.downcast_mut::<PageView>()).filter(|page| page.id() == previous) {
+                page.cancel(&context);
+            }
         }
 
         let had_work = !rq.is_empty();

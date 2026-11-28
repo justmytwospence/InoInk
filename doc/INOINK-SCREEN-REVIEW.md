@@ -42,8 +42,13 @@ Run these commands from the repository root.
    `target/inoink-emulator-shots` when that does not exist. Give `--source DIR` (repeatable) for other
    folders. A folder holds one subfolder of PNGs per device, named by its codename, or PNGs
    directly; then `--device NAME` names the device (default: the folder's name). Screenshots saved
-   with **S** in the interactive preview are such a folder:
+   with **S** in the interactive sample preview (`--sample`) are such a folder:
    `--source target/macos-preview/state/screenshots --device monza`.
+
+   For the default live profile, select interactive screenshots with
+   `--source .dev/simulator/screenshots --device monza`
+   (use the override path when `INOINK_DEV_DIR` is set). Capture defaults and automatic review
+   source discovery remain offline.
 3. Start the server and open the page:
 
    ```sh

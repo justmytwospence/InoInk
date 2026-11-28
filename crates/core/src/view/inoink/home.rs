@@ -18,6 +18,7 @@ use crate::view::inoink::actions::{apply_article_action, apply_bulk_action, undo
 use crate::view::inoink::categories::{category_items, CategoryItem, CategoryRow};
 use crate::view::inoink::group_header::GroupHeader;
 use crate::view::inoink::manage;
+use crate::view::inoink::navigation_footer::FooterSlots;
 use crate::view::inoink::page_progress::PageProgress;
 use crate::view::inoink::row::{ArticleRow, RowMode};
 use crate::view::inoink::state::{ReadingQueue, Tab};
@@ -790,25 +791,26 @@ impl InoInkHome {
         rq.add(RenderData::new(self.children[PAGES].id(), band, UpdateMode::Gui));
         // Footer menus open above the page indicator, leaving it in view.
         let menu_y = band.min.y;
+        let can_go_back = self.search.is_some() || (!self.showing_cats && Self::narrowed(context));
         let footer = self.children[FOOTER].downcast_mut::<Footer>().unwrap();
         let rect = footer.rect;
         footer.children.clear();
-        let side = rect.height() as i32;
-        let prev_rect = rect![rect.min, rect.min + side];
-        if prev {
-            footer.children.push(Box::new(Icon::new("arrow-left", prev_rect, Event::Page(CycleDir::Previous))));
-        } else {
-            footer.children.push(Box::new(Filler::new(prev_rect, WHITE)));
-        }
-        let next_rect = rect![rect.max - side, rect.max];
-        if next {
-            footer.children.push(Box::new(Icon::new("arrow-right", next_rect, Event::Page(CycleDir::Next))));
-        } else {
-            footer.children.push(Box::new(Filler::new(next_rect, WHITE)));
-        }
-        let x0 = rect.min.x + side;
-        let x1 = rect.max.x - side;
         if self.selecting.is_some() {
+            let side = rect.height() as i32;
+            let prev_rect = rect![rect.min, rect.min + side];
+            if prev {
+                footer.children.push(Box::new(Icon::new("arrow-left", prev_rect, Event::Page(CycleDir::Previous))));
+            } else {
+                footer.children.push(Box::new(Filler::new(prev_rect, WHITE)));
+            }
+            let next_rect = rect![rect.max - side, rect.max];
+            if next {
+                footer.children.push(Box::new(Icon::new("arrow-right", next_rect, Event::Page(CycleDir::Next))));
+            } else {
+                footer.children.push(Box::new(Filler::new(next_rect, WHITE)));
+            }
+            let x0 = rect.min.x + side;
+            let x1 = rect.max.x - side;
             // Selection mode: the actions across the footer, the selection menu last.
             let actions: [(&str, Option<BulkAction>); 5] = [
                 ("Read", Some(BulkAction::MarkRead)),
@@ -831,6 +833,26 @@ impl InoInkHome {
             rq.add(RenderData::new(footer.id, footer.rect, UpdateMode::Gui));
             return;
         }
+        let slots = FooterSlots::new(rect, true);
+        if can_go_back {
+            footer.children.push(Box::new(Label::new(slots.back, "‹ Back".to_string(), Align::Center).bold().event(Some(Event::Toggle(ViewId::SearchBar)))));
+        } else {
+            footer.children.push(Box::new(Filler::new(slots.back, WHITE)));
+        }
+        let prev_rect = slots.previous.unwrap();
+        let next_rect = slots.next.unwrap();
+        if prev {
+            footer.children.push(Box::new(Icon::new("arrow-left", prev_rect, Event::Page(CycleDir::Previous))));
+        } else {
+            footer.children.push(Box::new(Filler::new(prev_rect, WHITE)));
+        }
+        if next {
+            footer.children.push(Box::new(Icon::new("arrow-right", next_rect, Event::Page(CycleDir::Next))));
+        } else {
+            footer.children.push(Box::new(Filler::new(next_rect, WHITE)));
+        }
+        let x0 = slots.center.min.x;
+        let x1 = slots.center.max.x;
         let count = if total > 1 || !plus.is_empty() { format!("{page} / {total}{plus}") } else { String::new() };
         if let Some(controls) = list_controls {
             // Show, Group by and Sort by, each with its own menu, then the page number.

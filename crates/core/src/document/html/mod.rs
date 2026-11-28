@@ -6,7 +6,9 @@ pub mod style;
 pub mod layout;
 pub mod engine;
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::sync::Arc;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use fxhash::FxHashMap;
@@ -34,7 +36,7 @@ pub struct HtmlDocument {
     content: XmlTree,
     engine: Engine,
     pages: Vec<Page>,
-    parent: PathBuf,
+    resources: HtmlResources,
     size: usize,
     viewer_stylesheet: PathBuf,
     user_stylesheet: PathBuf,
@@ -64,6 +66,50 @@ impl ResourceFetcher for PathBuf {
     }
 }
 
+enum HtmlResources {
+    Files(PathBuf),
+    Memory(Arc<BTreeMap<String, Vec<u8>>>),
+}
+
+impl ResourceFetcher for HtmlResources {
+    fn fetch(&mut self, name: &str) -> Result<Vec<u8>, Error> {
+        match self {
+            HtmlResources::Files(root) => root.fetch(name),
+            HtmlResources::Memory(assets) => {
+                use std::path::Component;
+                let path = Path::new(name);
+                let scheme = name.split_once(':').is_some_and(|(prefix, _)| {
+                    let mut chars = prefix.chars();
+                    chars.next().is_some_and(|c| c.is_ascii_alphabetic()) &&
+                        chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                });
+                if scheme || path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir)) {
+                    return Err(anyhow::format_err!("invalid memory resource path"));
+                }
+                assets.get(name).cloned().ok_or_else(|| anyhow::format_err!("memory resource not found"))
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+
+    #[test]
+    fn memory_resources_accept_only_safe_exact_keys() {
+        let mut assets = BTreeMap::new();
+        for key in ["assets/a.png", "../secret", "/absolute", "https://example.com/a", "data:image/png"] {
+            assets.insert(key.to_string(), key.as_bytes().to_vec());
+        }
+        let mut resources = HtmlResources::Memory(Arc::new(assets));
+        assert_eq!(resources.fetch("assets/a.png").unwrap(), b"assets/a.png");
+        for key in ["../secret", "/absolute", "https://example.com/a", "data:image/png", "assets/../secret", "assets/./a.png", "missing"] {
+            assert!(resources.fetch(key).is_err(), "{key}");
+        }
+    }
+}
+
 unsafe impl Send for HtmlDocument {}
 unsafe impl Sync for HtmlDocument {}
 
@@ -83,7 +129,7 @@ impl HtmlDocument {
             engine: Engine::new(),
             pages: Vec::new(),
             top_reserve: 0,
-            parent: parent.to_path_buf(),
+            resources: HtmlResources::Files(parent.to_path_buf()),
             size,
             viewer_stylesheet: PathBuf::from(VIEWER_STYLESHEET),
             user_stylesheet: PathBuf::from(USER_STYLESHEET),
@@ -92,6 +138,14 @@ impl HtmlDocument {
     }
 
     pub fn new_from_memory(text: &str) -> HtmlDocument {
+        Self::from_memory_with_resources(text, HtmlResources::Files(PathBuf::default()))
+    }
+
+    pub fn new_from_memory_with_assets(text: &str, assets: Arc<BTreeMap<String, Vec<u8>>>) -> HtmlDocument {
+        Self::from_memory_with_resources(text, HtmlResources::Memory(assets))
+    }
+
+    fn from_memory_with_resources(text: &str, resources: HtmlResources) -> HtmlDocument {
         let size = text.len();
         let mut content = XmlParser::new(text).parse();
         content.wrap_lost_inlines();
@@ -102,7 +156,7 @@ impl HtmlDocument {
             engine: Engine::new(),
             pages: Vec::new(),
             top_reserve: 0,
-            parent: PathBuf::default(),
+            resources,
             size,
             viewer_stylesheet: PathBuf::from(VIEWER_STYLESHEET),
             user_stylesheet: PathBuf::from(USER_STYLESHEET),
@@ -207,7 +261,7 @@ impl HtmlDocument {
                     if child.tag_name() == Some("link") && child.attribute("rel") == Some("stylesheet") {
                         if let Some(href) = child.attribute("href") {
                             if let Some(name) = spine_dir.join(href).normalize().to_str() {
-                                if let Ok(buf) = self.parent.fetch(name) {
+                                if let Ok(buf) = self.resources.fetch(name) {
                                     if let Ok(text) = String::from_utf8(buf) {
                                         let mut css = CssParser::new(&text).parse();
                                         inner_css.append(&mut css, false);
@@ -261,7 +315,7 @@ impl HtmlDocument {
 
         pages.push(Vec::new());
 
-        self.engine.build_display_list(self.content.root(), &style, &loop_context, &stylesheet, &root_data, &mut self.parent, &mut draw_state, &mut pages);
+        self.engine.build_display_list(self.content.root(), &style, &loop_context, &stylesheet, &root_data, &mut self.resources, &mut draw_state, &mut pages);
 
         pages.retain(|page| !page.is_empty());
 
@@ -429,7 +483,7 @@ impl Document for HtmlDocument {
         let offset = self.resolve_location(loc)?;
         let page_index = self.page_index(offset)?;
         let page = self.pages[page_index].clone();
-        let pixmap = self.engine.render_page(&page, scale, samples, &mut self.parent)?;
+        let pixmap = self.engine.render_page(&page, scale, samples, &mut self.resources)?;
 
         Some((pixmap, offset))
     }

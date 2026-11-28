@@ -6,6 +6,20 @@ use crate::store::{ArticleRecord, Subscription, TagInfo};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub fn parse_saved_web_page_response(body: &[u8]) -> Result<ArticleId> {
+    let invalid = || Error::UnknownOutcome("Inoreader returned an unexpected save response. Check Read later before trying again.".into());
+    let text = std::str::from_utf8(body).map_err(|_| invalid())?.trim();
+    let hex = text.strip_prefix("/article/").ok_or_else(invalid)?;
+    if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let id = u64::from_str_radix(hex, 16).map_err(|_| invalid())?;
+    if id == 0 {
+        return Err(invalid());
+    }
+    Ok(ArticleId(id))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserInfo {
     pub user_id: String,

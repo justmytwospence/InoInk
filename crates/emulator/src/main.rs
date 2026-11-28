@@ -27,6 +27,7 @@ use plato_core::view::notification::show_notification;
 use plato_core::startup_check;
 use plato_core::view::dialog::Dialog;
 use plato_core::view::inoink::light_panel::LightPanel;
+use plato_core::view::inoink::web_page::{apply_page_event, begin_page, web_history_prune_indices, PageView};
 use plato_core::view::menu::{Menu, MenuKind};
 use plato_core::view::intermission::Intermission;
 use plato_core::view::dictionary::Dictionary;
@@ -298,10 +299,12 @@ fn main() -> Result<(), Error> {
                                     if scancode == Scancode::I {
                                         tx.send(Event::Gesture(GestureEvent::Spread { center,
                                                                                       factor: 2.0,
+                                                                                      starts: None,
                                                                                       axis: Axis::Diagonal })).ok();
                                     } else {
                                         tx.send(Event::Gesture(GestureEvent::Pinch { center,
                                                                                      factor: 0.5,
+                                                                                     starts: None,
                                                                                      axis: Axis::Diagonal })).ok();
                                     }
                                 },
@@ -343,6 +346,7 @@ fn main() -> Result<(), Error> {
         }
 
         while let Ok(evt) = rx.recv_timeout(Duration::from_millis(20)) {
+            let previous_page = view.downcast_ref::<PageView>().map(View::id);
             match evt {
                 Event::OpenArticle(id) => {
                     view.children_mut().retain(|child| !child.is::<Menu>());
@@ -398,22 +402,19 @@ fn main() -> Result<(), Error> {
                 },
                 Event::OpenWebPage(ref url) => {
                     view.children_mut().retain(|child| !child.is::<Menu>());
-                    let why = if context.inoink.handle.is_none() {
-                        Some("Sign in to open links".to_string())
-                    } else if !context.online {
-                        Some("Connect to Wi-Fi to open links".to_string())
-                    } else {
-                        None
-                    };
-                    match why {
-                        Some(m) => {
-                            show_notification(view.as_mut(), m, &tx, &mut rq, &mut context);
-                        },
-                        None => {
-                            context.inoink.opening_page = Some(url.clone());
-                            context.inoink.submit(plato_core::inoink::runtime::Command::FetchPage(url.clone()));
-                            show_notification(view.as_mut(), "Loading the page".to_string(), &tx, &mut rq, &mut context);
-                        },
+                    let rect = context.fb.rect();
+                    let mut frame = begin_page(&mut context, rect, url, &tx, &mut rq);
+                    transfer_notifications(view.as_mut(), &mut frame, &mut rq, &mut context);
+                    history.push(view);
+                    view = Box::new(frame);
+                },
+                Event::WebPage(ref event) => {
+                    if let Some(reader) = apply_page_event(view.as_mut(), event, &tx, &mut rq, &mut context) {
+                        view = Box::new(reader);
+                        let views: Vec<_> = history.iter().map(|item| item.as_ref()).collect();
+                        for index in web_history_prune_indices(&views, view.as_ref()).into_iter().rev() {
+                            history.remove(index);
+                        }
                     }
                 },
                 Event::ShowDocument(id, kind) => {
@@ -456,7 +457,8 @@ fn main() -> Result<(), Error> {
                     let inside = path.canonicalize().ok().zip(context.inoink.cache.root().canonicalize().ok()).is_some_and(|(p, root)| p.starts_with(root));
                     if inside {
                         let iv = ImageView::new(context.fb.rect(), path.clone(), &mut context);
-                        let next_view = Box::new(iv) as Box<dyn View>;
+                        let mut next_view = Box::new(iv) as Box<dyn View>;
+                        transfer_notifications(view.as_mut(), next_view.as_mut(), &mut rq, &mut context);
                         rq.add(RenderData::new(next_view.id(), context.fb.rect(), UpdateMode::Full));
                         history.push(view as Box<dyn View>);
                         view = next_view;
@@ -487,22 +489,7 @@ fn main() -> Result<(), Error> {
                         }
                     }
                     if let plato_core::inoink::runtime::Update::Cycle(rep) = u {
-                        if let Some(m) = plato_core::view::inoink::actions::share_message(rep) {
-                            show_notification(view.as_mut(), m, &tx, &mut rq, &mut context);
-                        }
-                    }
-                    if let plato_core::inoink::runtime::Update::PageReady(url, r) = u {
-                        if context.inoink.opening_page.as_deref() == Some(url.as_str()) {
-                            context.inoink.opening_page = None;
-                            if let Ok(path) = r {
-                                if let Some(r) = Reader::new_web(context.fb.rect(), path, url, &tx, &mut context) {
-                                    let mut next_view = Box::new(r) as Box<dyn View>;
-                                    transfer_notifications(view.as_mut(), next_view.as_mut(), &mut rq, &mut context);
-                                    history.push(view as Box<dyn View>);
-                                    view = next_view;
-                                }
-                            }
-                        }
+                        plato_core::view::inoink::actions::notify_cycle_results(view.as_mut(), rep, &tx, &mut rq, &mut context);
                     }
                     handle_event(view.as_mut(), &evt, &tx, &mut bus, &mut rq, &mut context);
                 },
@@ -561,7 +548,11 @@ fn main() -> Result<(), Error> {
                     history.push(view as Box<dyn View>);
                     view = next_view;
                 },
+                Event::Back if view.downcast_mut::<PageView>().is_some_and(|page| page.dismiss_qr(&mut rq)) => (),
                 Event::Back => {
+                    if let Some(page) = view.downcast_mut::<PageView>() {
+                        page.cancel(&context);
+                    }
                     if let Some(v) = history.pop() {
                         view = v;
                         if view.is::<InoInkHome>() {
@@ -711,6 +702,13 @@ fn main() -> Result<(), Error> {
                 _ => {
                     handle_event(view.as_mut(), &evt, &tx, &mut bus, &mut rq, &mut context);
                 },
+            }
+
+            // A navigation pushed over a PageView abandons that attempt too.
+            if let Some(previous) = previous_page {
+                if let Some(page) = history.last_mut().and_then(|item| item.downcast_mut::<PageView>()).filter(|page| page.id() == previous) {
+                    page.cancel(&context);
+                }
             }
         }
 

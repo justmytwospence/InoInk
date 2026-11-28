@@ -9,6 +9,7 @@ cleanup() {
  # A failed lifecycle assertion must not leave a blocked fake emulator behind.
  [ -z "$controller" ] || kill -s TERM "$controller" 2>/dev/null || :
  [ -z "$signal_child" ] || kill -s KILL "$signal_child" 2>/dev/null || :
+ rm -f "$WORK-alias"
  rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -16,11 +17,21 @@ repo="$WORK/repo with spaces"; bin="$WORK/bin"; log="$WORK/log"
 mkdir -p "$repo/scripts" "$repo/build/inputs" "$repo/mupdf_wrapper" "$bin"
 cp "$ROOT/scripts/preview-macos.sh" "$repo/scripts/"
 cp "$ROOT/build/inputs.lock.json" "$repo/build/"
+cp "$ROOT/.gitignore" "$repo/.gitignore"
+git -C "$repo" init -q
 printf 'fake archive\n' > "$repo/build/inputs/mupdf-1.27.0-source.tar.gz"
 printf '#!/bin/sh\necho dev\n' > "$repo/scripts/version.sh"
 printf '#!/bin/sh\nmkdir -p ../target/mupdf_wrapper/Darwin; touch ../target/mupdf_wrapper/Darwin/libmupdf_wrapper.a\n' > "$repo/mupdf_wrapper/build.sh"
 chmod +x "$repo/scripts/version.sh"
-export TEST_LOG="$log" TEST_REPO="$repo" PATH="$bin:$PATH"
+HOME="$WORK/home"; INOINK_DEV_DIR="$WORK/dev profile"
+mkdir -p "$HOME"
+REAL_GIT=$(command -v git)
+export HOME INOINK_DEV_DIR TEST_LOG="$log" TEST_REPO="$repo" REAL_GIT PATH="$bin:$PATH"
+cat > "$bin/git" <<'EOF'
+#!/bin/sh
+if [ "${FAIL_GIT_PROBE:-0}" = 1 ]; then echo 'fatal: unexpected git failure' >&2; exit 128; fi
+exec "$REAL_GIT" "$@"
+EOF
 cat > "$bin/uname" <<'EOF'
 #!/bin/sh
 case $1 in -s) echo "${FAKE_OS:-Darwin}";; -m) echo "${FAKE_ARCH:-arm64}";; esac
@@ -33,6 +44,10 @@ case $1 in
  list) if [ "${3:-}" = "${MISSING:-none}" ] && [ ! -e "$TEST_REPO/installed" ]; then exit 1; fi; echo "$3 1.0";;
  install) touch "$TEST_REPO/installed";;
 esac
+EOF
+cat > "$bin/rustc" <<'EOF'
+#!/bin/sh
+echo 'host: aarch64-apple-darwin'
 EOF
 cat > "$bin/xcrun" <<'EOF'
 #!/bin/sh
@@ -62,10 +77,31 @@ EOF
 cat > "$bin/mv" <<'EOF'
 #!/bin/sh
 case ${FAIL_PUBLISH:-0}:$1 in 1:*/staging.*/data) exit 7 ;; esac
+if [ -n "${FAIL_MV_DEST:-}" ]; then
+ for arg do [ "$arg" != "$FAIL_MV_DEST" ] || exit 7; done
+fi
+if [ -n "${COLLIDE_MV_DEST:-}" ]; then
+ for arg do
+  if [ "$arg" = "$COLLIDE_MV_DEST" ]; then mkdir -p "$arg"; echo collision > "$arg/sentinel"; fi
+ done
+fi
 /bin/mv "$@" || exit $?
+if [ -n "${CANCEL_MIGRATION_DEST:-}" ]; then
+ for arg do
+  if [ "$arg" = "$CANCEL_MIGRATION_DEST" ]; then kill -s TERM "$(cat "$TEST_REPO/target/macos-preview/run.lock/pid")"; fi
+ done
+fi
 case ${CANCEL_PUBLISH:-}:$1 in
  backup:*/state/data|install:*/staging.*/data)
   kill -s TERM "$(cat "$TEST_REPO/target/macos-preview/run.lock/pid")" ;;
+esac
+EOF
+cat > "$bin/cp" <<'EOF'
+#!/bin/sh
+case ${FAIL_LEGACY_COPY:-0}:$* in 1:*'/live/.'*) exit 7 ;; esac
+/bin/cp "$@" || exit $?
+case ${CANCEL_LEGACY_COPY:-0}:$* in
+ 1:*'/live/.'*) kill -s TERM "$(cat "$TEST_REPO/target/macos-preview/run.lock/pid")" ;;
 esac
 EOF
 cat > "$bin/cargo" <<'EOF'
@@ -111,6 +147,14 @@ INNER
 cat > "$bin/inoink-emulator" <<'INNER'
 #!/bin/sh
 echo "emulator $* PRODUCT=$PRODUCT MODEL_NUMBER=$MODEL_NUMBER SETTINGS=$INOINK_SETTINGS SDL=${SDL_VIDEODRIVER-unset} SECRETS=${INOINK_CLIENT_ID-unset}/${INOINK_CLIENT_SECRET-unset}/${INOINK_REDIRECT_URI-unset}" >> "$TEST_LOG"
+if [ -n "${SIMULATE_CREDENTIALS:-}" ]; then
+ (
+  while [ "$#" -gt 0 ]; do
+   case $1 in --data) printf '%s\n' "$SIMULATE_CREDENTIALS" > "$2/credentials.json"; break ;; esac
+   shift
+  done
+ )
+fi
 case " $* " in *" --scripted-tour "*)
  # A tour changes its data and saves screens; the capture must use copies.
  data= shots=
@@ -126,6 +170,12 @@ if [ "${CHECK_STDIN:-0}" = 1 ]; then
  IFS= read -r input || exit 82
  [ "$input" = dummy-emulator ] || exit 83
 fi
+profile_lock="${INOINK_DEV_DIR}.run.lock"
+case ${PROFILE_LOCK_MUTATION:-} in
+ replace) mv "$profile_lock" "$profile_lock.original"; mkdir "$profile_lock"; echo "$$" > "$profile_lock/pid"; echo keep > "$profile_lock/keep" ;;
+ missing-pid) rm "$profile_lock/pid"; echo keep > "$profile_lock/keep" ;;
+ extra-file) echo keep > "$profile_lock/keep" ;;
+esac
 case ${CHILD_LOCK:-} in
  replace)
   mv "$lock" "$lock.original"
@@ -155,11 +205,12 @@ chmod +x "$bin"/*
 run() { sh "$repo/scripts/preview-macos.sh" "$@" > "$WORK/out" 2>&1; }
 fail() { echo "FAIL: $*"; [ ! -f "$WORK/out" ] || tail -20 "$WORK/out"; [ ! -f "$log" ] || tail -5 "$log"; exit 1; }
 run --help || fail help
+grep -qi 'live' "$WORK/out" && grep -qi 'default' "$WORK/out" || fail 'help live default'
 FAKE_OS=Linux run --build-only && fail 'unsupported OS' || :
 unset FAKE_OS
 FAKE_ARCH=x86_64 run --build-only && fail 'unsupported architecture' || :
 unset FAKE_ARCH
-for args in '--scale' '--scale nan' '--scale 0' '--scale 2.1' '--wat' '--reset --build-only' '--refresh' '--inoreader --refresh --build-only' '--inoreader --reset' '--live --inoreader' '--live --reset' \
+for args in '--scale' '--scale nan' '--scale 0' '--scale 2.1' '--wat' '--reset --build-only' '--refresh' '--inoreader --refresh --build-only' '--inoreader --reset' '--live --inoreader' '--live --reset' '--reset' '--sample --live' '--live --sample' '--sample --inoreader' '--inoreader --sample' \
  '--capture --live' '--capture --build-only' '--capture --reset' '--device monza:390' '--capture --device' '--capture --device monza' '--capture --device 1x:2' '--capture --device a:b' '--capture --device a:1:2'; do
  # Intentional split of fixed test cases.
  # shellcheck disable=SC2086
@@ -182,17 +233,17 @@ rm "$repo/target/macos-preview/native/lib/libmupdf.a"
 : > "$log"; run --build-only || fail 'missing archive rebuild'
 grep -q '^make' "$log" || fail 'missing archive not rebuilt'
 : > "$log"
-CARGO_TARGET_DIR=/bad INOINK_SETTINGS=/bad SDL_VIDEODRIVER=dummy run --scale 0.4 || fail launch
+CARGO_TARGET_DIR=/bad INOINK_SETTINGS=/bad SDL_VIDEODRIVER=dummy run --sample --scale 0.4 || fail launch
 unset CARGO_TARGET_DIR INOINK_SETTINGS SDL_VIDEODRIVER
 state="$repo/target/macos-preview/state"
 grep -q '^fixtures ' "$log" || fail fixtures
 grep -Fq "--scale 0.4 --screenshots $state/screenshots PRODUCT=monza MODEL_NUMBER=390 SETTINGS=$state/Settings.toml SDL=unset" "$log" 2>/dev/null || grep -Fq -- "--scale 0.4 --screenshots $state/screenshots PRODUCT=monza MODEL_NUMBER=390 SETTINGS=$state/Settings.toml SDL=unset" "$log" || fail isolation
 ! grep '^emulator' "$log" | grep -q -- '--online\|--scripted-tour' || fail offline
 echo keep > "$state/Settings.toml"; echo cache > "$repo/target/macos-preview/native/keep"
-: > "$log"; run || fail relaunch
+: > "$log"; run --sample || fail relaunch
 ! grep -q '^fixtures' "$log" || fail 'regenerated fixtures'
 [ "$(cat "$state/Settings.toml")" = keep ] || fail 'lost settings'
-run --reset || fail reset
+run --sample --reset || fail reset
 [ ! -e "$state/Settings.toml" ] && [ -f "$repo/target/macos-preview/native/keep" ] || fail 'reset scope'
 # Capture: the tour runs without a window on fresh sample data and replaces only its own screens.
 echo keep > "$state/Settings.toml"; echo mine > "$state/data/db"
@@ -218,10 +269,10 @@ run --capture || fail 'default capture'
 [ -f "$repo/target/macos-preview/captures/sample/monza/01-a.png" ] && [ -f "$cap/01-a.png" ] || fail 'captures of devices are separate'
 [ ! -e "$repo/target/macos-preview/run.lock" ] || fail 'capture lock cleanup'
 rm -rf "$state/data"
-FIXTURE_FAIL=1 run && fail 'fixture failure' || :
+FIXTURE_FAIL=1 run --sample && fail 'fixture failure' || :
 unset FIXTURE_FAIL
 [ ! -e "$state/data" ] || fail 'fixture failure left data'
-CHILD_EXIT=7 run && fail 'child failure' || status=$?
+CHILD_EXIT=7 run --sample && fail 'child failure' || status=$?
 unset CHILD_EXIT
 [ "$status" = 7 ] || fail 'child status'
 lock="$repo/target/macos-preview/run.lock"
@@ -246,7 +297,7 @@ for pid in 99999999 invalid ''; do
 done
 rm -r "$lock"
 for mode in replace missing-pid extra-file; do
- CHILD_LOCK=$mode run || fail "lock mutation: $mode"
+ CHILD_LOCK=$mode run --sample || fail "lock mutation: $mode"
  unset CHILD_LOCK
  [ "$(cat "$lock/keep")" = keep ] || fail "deleted unowned lock contents: $mode"
  case $mode in
@@ -285,7 +336,7 @@ for signal in INT TERM; do
   grep -q 'preview already running' "$WORK/contender-out" || fail 'shutdown lock not live'
  ) &
  controller=$!
- status=0; CHILD_WAIT=1 run || status=$?
+ status=0; CHILD_WAIT=1 run --sample || status=$?
  unset CHILD_WAIT
  signal_child=$(cat "$WORK/signal-child")
  wait "$controller" || fail "$signal controller"
@@ -340,7 +391,7 @@ rm "$real/state/data/preview-sandbox.json"
 : > "$log"; run --inoreader && fail 'unmarked state accepted' || :
 ! grep -q '^snapshot\|^emulator' "$log" || fail 'unmarked state opened'
 touch "$real/state/data/preview-sandbox.json"
-run --reset || fail 'sample reset with real data'
+run --sample --reset || fail 'sample reset with real data'
 [ "$(cat "$real/state/data/db")" = local ] && [ -f "$real/auth/credentials.json" ] || fail 'sample reset removed real data'
 # A capture of the snapshot works on a copy and never downloads.
 : > "$log"; run --inoreader --capture || fail 'snapshot capture'
@@ -395,7 +446,7 @@ for mode in login snapshot emulator; do
   case $mode in
    login) rm -rf "$real/auth"; args='--inoreader --refresh'; LOGIN_WAIT=1; export LOGIN_WAIT ;;
    snapshot) mkdir -p "$real/auth"; touch "$real/auth/credentials.json"; args='--inoreader --refresh'; SNAPSHOT_WAIT=1; export SNAPSHOT_WAIT ;;
-   emulator) args=; CHILD_WAIT=1; export CHILD_WAIT ;;
+   emulator) args=--sample; CHILD_WAIT=1; export CHILD_WAIT ;;
   esac
   (
    trap 'printf "exit\n" >&4' EXIT
@@ -454,7 +505,7 @@ repo = pathlib.Path(sys.argv[1])
 real = repo / 'target/macos-preview/inoreader'
 (real / 'auth/credentials.json').unlink(missing_ok=True)
 for args, expected in [(['--inoreader', '--refresh'], ['login', 'snapshot', 'emulator']),
-                       ([], ['emulator'])]:
+                       (['--sample'], ['emulator'])]:
     pid, terminal = pty.fork()
     if pid == 0:
         os.environ['CHECK_STDIN'] = '1'
@@ -492,4 +543,343 @@ for args, expected in [(['--inoreader', '--refresh'], ['login', 'snapshot', 'emu
             os.waitpid(pid, 0)
         os.close(terminal)
 PY
+# Persistent live profile: only dummy data, with no terminal authorization.
+: > "$log"
+( export INOINK_CLIENT_ID=id INOINK_CLIENT_SECRET=secret INOINK_REDIRECT_URI=uri; run < /dev/null ) || fail 'default live launch'
+grep -Fq "Live dev profile: $INOINK_DEV_DIR" "$WORK/out" || fail 'live profile announcement'
+grep -Fq 'Changes sync to your real Inoreader account.' "$WORK/out" || fail 'live warning'
+grep -Fq 'Settings > Accounts > Set up from a phone...' "$WORK/out" || fail 'first sign-in guidance'
+grep '^emulator ' "$log" | grep -Fq -- "--data $INOINK_DEV_DIR/data" || fail 'live data path'
+grep '^emulator ' "$log" | grep -Fq -- "--screenshots $INOINK_DEV_DIR/screenshots" || fail 'live screenshots path'
+grep '^emulator ' "$log" | grep -Fq "SETTINGS=$INOINK_DEV_DIR/Settings.toml" || fail 'live settings path'
+grep '^emulator ' "$log" | grep -q -- '--online' || fail 'live not online'
+grep '^emulator ' "$log" | grep -q 'SECRETS=unset/unset/unset' || fail 'live inherited secrets'
+! grep -q '^authorize\|^snapshot\|^fixtures' "$log" || fail 'live invoked CLI'
+[ "$(ls -ld "$INOINK_DEV_DIR" | cut -c1-10)" = drwx------ ] && [ "$(ls -ld "$INOINK_DEV_DIR/data" | cut -c1-10)" = drwx------ ] || fail 'live permissions'
+printf 'settings\n' > "$INOINK_DEV_DIR/Settings.toml"
+printf 'database\n' > "$INOINK_DEV_DIR/data/db"
+SIMULATE_CREDENTIALS=dummy-token run --live < /dev/null || fail 'simulated sign-in'
+unset SIMULATE_CREDENTIALS
+: > "$log"; run < /dev/null || fail 'signed-in relaunch'
+[ "$(cat "$INOINK_DEV_DIR/data/credentials.json")" = dummy-token ] && [ "$(cat "$INOINK_DEV_DIR/Settings.toml")" = settings ] || fail 'live persistence'
+! grep -q '^authorize\|^snapshot\|^fixtures' "$log" || fail 'relaunch invoked CLI'
+! grep -Fq 'Settings > Accounts > Set up from a phone...' "$WORK/out" || fail 'signed-in setup guidance repeated'
+run --live --live || fail 'repeated live mode'
+run --sample --sample || fail 'repeated sample mode'
+run --inoreader --inoreader || fail 'repeated snapshot mode'
+SIMULATE_CREDENTIALS=rotated-token run || fail 'simulated refresh'
+unset SIMULATE_CREDENTIALS
+run || fail 'rotated token relaunch'
+[ "$(cat "$INOINK_DEV_DIR/data/credentials.json")" = rotated-token ] || fail 'rotated token lost'
+rm "$INOINK_DEV_DIR/data/credentials.json"
+: > "$log"; run < /dev/null || fail 'signed-out launch'
+[ ! -e "$INOINK_DEV_DIR/data/credentials.json" ] && grep -Fq 'Settings > Accounts > Set up from a phone...' "$WORK/out" || fail 'signed-out guidance'
+! grep -q '^authorize\|^snapshot\|^fixtures' "$log" || fail 'signed-out auto authorization'
+printf 'rotated-token\n' > "$INOINK_DEV_DIR/data/credentials.json"
+# Compare the entire profile, including names and bytes, around unrelated modes.
+profile_digest() { (cd "$INOINK_DEV_DIR" && find . -type f -exec /usr/bin/shasum -a 256 {} \; | sort); }
+profile_digest > "$WORK/profile-before"
+run --sample --reset || fail 'sample reset isolation'
+run --inoreader --refresh || fail 'snapshot refresh isolation'
+run --capture --sample || fail 'sample capture isolation'
+run --capture --inoreader || fail 'snapshot capture isolation'
+run --build-only --live || fail 'live build-only isolation'
+profile_digest > "$WORK/profile-after"
+cmp -s "$WORK/profile-before" "$WORK/profile-after" || fail 'other mode changed live files'
+# A clean build output cannot remove persistent state.
+rm -rf "$repo/target"
+: > "$log"; run || fail 'launch after cargo clean'
+cmp -s "$WORK/profile-before" "$WORK/profile-after" || fail 'profile comparison'
+profile_digest > "$WORK/profile-after"
+cmp -s "$WORK/profile-before" "$WORK/profile-after" || fail 'cargo clean changed profile'
+! grep -q '^authorize\|^snapshot\|^fixtures' "$log" || fail 'clean launch reauthenticated'
+repo2="$WORK/second checkout"
+mkdir -p "$repo2/scripts" "$repo2/build/inputs" "$repo2/mupdf_wrapper"
+cp "$repo/scripts/preview-macos.sh" "$repo/scripts/version.sh" "$repo2/scripts/"
+cp "$repo/build/inputs.lock.json" "$repo2/build/"
+cp "$repo/build/inputs/mupdf-1.27.0-source.tar.gz" "$repo2/build/inputs/"
+cp "$repo/mupdf_wrapper/build.sh" "$repo2/mupdf_wrapper/"
+run2() { TEST_REPO="$repo2" sh "$repo2/scripts/preview-macos.sh" "$@" > "$WORK/out" 2>&1; }
+: > "$log"; run2 || fail 'second checkout launch'
+grep '^emulator ' "$log" | grep -Fq -- "--data $INOINK_DEV_DIR/data" || fail 'checkout profile mismatch'
+! grep -q '^authorize\|^snapshot\|^fixtures' "$log" || fail 'second checkout reauthenticated'
+profile_digest > "$WORK/profile-after"; cmp -s "$WORK/profile-before" "$WORK/profile-after" || fail 'second checkout changed profile'
+( unset INOINK_DEV_DIR; run ) || fail 'default project profile'
+[ -d "$repo/.dev/simulator/data" ] || fail 'default project profile missing'
+( INOINK_DEV_DIR="$repo/.dev/simulator" run ) || fail 'explicit reserved profile'
+# Fail closed if the root ignore rule is removed or negated.
+cp "$repo/.gitignore" "$WORK/gitignore.saved"
+printf '!/.dev/\n' >> "$repo/.gitignore"
+: > "$log"; status=0; ( unset INOINK_DEV_DIR; run ) || status=$?
+[ "$status" = 2 ] && [ ! -s "$log" ] || fail 'unignored local credentials accepted'
+cp "$WORK/gitignore.saved" "$repo/.gitignore"
+mv "$repo/.dev" "$WORK/local-profile"
+ln -s "$WORK/local-profile" "$repo/.dev"
+: > "$log"; status=0; ( unset INOINK_DEV_DIR; run ) || status=$?
+[ "$status" = 2 ] && [ ! -s "$log" ] || fail 'symlinked .dev accepted'
+rm "$repo/.dev"; mv "$WORK/local-profile" "$repo/.dev"
+for bad in relative '~/literal' / '////'; do
+ : > "$log"
+ status=0; ( INOINK_DEV_DIR="$bad" run ) || status=$?
+ [ "$status" = 2 ] || fail "invalid profile path: $bad ($status)"
+ [ ! -s "$log" ] || fail 'invalid path ran build commands'
+done
+( INOINK_DEV_DIR=relative run --sample ) || fail 'sample validated live path'
+( INOINK_DEV_DIR=relative run --build-only ) || fail 'build-only validated live path'
+ln -s "$INOINK_DEV_DIR" "$WORK/profile-link"
+status=0; ( INOINK_DEV_DIR="$WORK/profile-link" run ) || status=$?
+[ "$status" = 2 ] || fail 'symlink profile accepted'
+mkdir -p "$WORK/sandbox/data"; touch "$WORK/sandbox/data/preview-sandbox.json"
+( INOINK_DEV_DIR="$WORK/sandbox" run ) && fail 'sandbox live override accepted' || :
+[ -f "$WORK/sandbox/data/preview-sandbox.json" ] || fail 'sandbox marker removed'
+# Build-only must not initialize its parent or migrate a legacy profile.
+legacy="$repo/target/macos-preview/live"
+mkdir -p "$legacy/data"; echo legacy > "$legacy/data/db"
+( INOINK_DEV_DIR="$WORK/uninitialized/parent/profile" run --build-only --live ) || fail 'uninitialized build-only'
+[ ! -e "$WORK/uninitialized" ] && [ -f "$legacy/data/db" ] || fail 'build-only initialized or migrated'
+# Migration publishes once and retains its source as an archive.
+echo credentials > "$legacy/data/credentials.json"; echo legacy-settings > "$legacy/Settings.toml"
+mkdir -p "$legacy/screenshots"; echo screenshot > "$legacy/screenshots/one.png"
+migrated="$WORK/migration/profile"
+: > "$log"; ( INOINK_DEV_DIR="$migrated" run ) || fail 'legacy migration'
+[ "$(cat "$migrated/data/db")" = legacy ] && [ "$(cat "$migrated/data/credentials.json")" = credentials ] && [ "$(cat "$migrated/Settings.toml")" = legacy-settings ] && [ -f "$migrated/screenshots/one.png" ] || fail 'migration contents'
+[ -f "$legacy.migrated/data/db" ] && [ ! -e "$legacy" ] || fail 'migration archive'
+! grep -q '^authorize\|^snapshot\|^fixtures' "$log" || fail 'migration invoked auth'
+mkdir -p "$legacy/data"; echo newer > "$legacy/data/db"
+( INOINK_DEV_DIR="$migrated" run ) || fail 'existing durable profile'
+[ "$(cat "$migrated/data/db")" = legacy ] && [ "$(cat "$legacy/data/db")" = newer ] || fail 'merged existing profile'
+rm -rf "$legacy" "$legacy.migrated"
+# Reject dangerous sources and injected copy/publication failures without data loss.
+for problem in root-link data-link marker backup copy publish cancel-copy; do
+ rm -rf "$legacy" "$legacy.migrated" "$WORK/migration-failure"
+ mkdir -p "$legacy/data"; echo source > "$legacy/data/db"
+ case $problem in
+  root-link) mv "$legacy" "$legacy.source"; ln -s "$legacy.source" "$legacy" ;;
+  data-link) mv "$legacy/data" "$legacy/source-data"; ln -s source-data "$legacy/data" ;;
+  marker) touch "$legacy/data/preview-sandbox.json" ;;
+  backup) mkdir "$legacy.migrated"; echo backup > "$legacy.migrated/keep" ;;
+ esac
+ dest="$WORK/migration-failure/profile"
+ case $problem in
+  copy) ( FAIL_LEGACY_COPY=1 INOINK_DEV_DIR="$dest" run ) && fail 'migration copy failure accepted' || : ;;
+  publish) ( FAIL_MV_DEST="$dest" INOINK_DEV_DIR="$dest" run ) && fail 'migration publication failure accepted' || : ;;
+  cancel-copy) status=0; ( CANCEL_LEGACY_COPY=1 INOINK_DEV_DIR="$dest" run ) || status=$?; [ "$status" = 143 ] || fail 'migration copy cancellation status' ;;
+  *) ( INOINK_DEV_DIR="$dest" run ) && fail "migration accepted $problem" || : ;;
+ esac
+ [ -e "$legacy/data/db" ] && [ ! -e "$dest" ] || fail "migration failure lost source or published: $problem"
+ [ "$problem" != backup ] || [ -f "$legacy.migrated/keep" ] || fail 'backup overwritten'
+ [ -z "$(find "$WORK/migration-failure" -type d -name '.inoink-migration.*' -print 2>/dev/null)" ] || fail 'migration staging left behind'
+ rm -rf "$legacy.source"
+done
+rm -rf "$legacy" "$legacy.migrated"
+for problem in archive cancel-published; do
+ rm -rf "$WORK/migration-published" "$legacy" "$legacy.migrated"
+ mkdir -p "$legacy/data"; echo source > "$legacy/data/db"
+ dest="$WORK/migration-published/profile"
+ case $problem in
+  archive) ( FAIL_MV_DEST="$legacy.migrated" INOINK_DEV_DIR="$dest" run ) && fail 'archive failure accepted' || : ;;
+  cancel-published) status=0; ( CANCEL_MIGRATION_DEST="$dest" INOINK_DEV_DIR="$dest" run ) || status=$?; [ "$status" = 143 ] || fail 'published cancellation status' ;;
+ esac
+ [ -f "$legacy/data/db" ] && [ -f "$dest/data/db" ] || fail "published migration lost copies: $problem"
+ grep -Fq "$legacy" "$WORK/out" && grep -Fq "$dest" "$WORK/out" || fail 'published migration paths not reported'
+ ( INOINK_DEV_DIR="$dest" run ) || fail 'published profile reuse'
+ [ -f "$legacy/data/db" ] && [ ! -e "$legacy.migrated" ] || fail 'published migration retried'
+done
+rm -rf "$legacy" "$legacy.migrated"
+# Protect replaced, incomplete and nonempty shared profile locks.
+profile_lock="$INOINK_DEV_DIR.run.lock"
+for mutation in replace missing-pid extra-file; do
+ ( PROFILE_LOCK_MUTATION=$mutation run ) || fail "profile lock mutation: $mutation"
+ [ "$(cat "$profile_lock/keep")" = keep ] || fail "profile lock removed: $mutation"
+ case $mutation in
+  replace) [ -f "$profile_lock/pid" ] || fail 'replacement PID removed'; rm -r "$profile_lock.original" ;;
+  *) [ ! -e "$profile_lock/pid" ] || fail 'owned profile PID left' ;;
+ esac
+ rm -r "$profile_lock"
+done
+for pid in 99999999 invalid ''; do
+ mkdir "$profile_lock"; [ -z "$pid" ] || echo "$pid" > "$profile_lock/pid"
+ run2 && fail 'stale profile lock accepted' || :
+ grep -Fq "$profile_lock" "$WORK/out" || fail 'profile lock conflict path missing'
+ [ -d "$profile_lock" ] || fail 'stale profile lock removed'
+ rm -r "$profile_lock"
+done
+# Physical ancestor aliases must contend for the same shared profile lock.
+ln -s "$WORK" "$WORK-alias"
+: > "$log"
+( INOINK_DEV_DIR="$WORK-alias/dev profile" run2 ) || fail 'ancestor alias launch'
+grep -Fq "Live dev profile: $INOINK_DEV_DIR" "$WORK/out" || fail 'alias profile not canonical'
+grep '^emulator ' "$log" | grep -Fq -- "--data $INOINK_DEV_DIR/data" || fail 'alias emulator path not canonical'
+# The second checkout must fail promptly while a live child is shutting down.
+mkfifo "$WORK/live-events" "$WORK/live-commands"
+exec 3<> "$WORK/live-events" 4<> "$WORK/live-commands"
+(
+ trap 'printf "exit\n" >&4' EXIT
+ IFS=' ' read -r event pid <&3; [ "$event" = ready ] || fail 'live readiness'
+ echo "$pid" > "$WORK/signal-child"
+ launcher=$(cat "$lock/pid")
+ [ "$(cat "$profile_lock/pid")" = "$launcher" ] || fail 'live profile lock owner'
+ run2 && fail 'concurrent shared profile accepted' || :
+ grep -Fq "$profile_lock" "$WORK/out" || fail 'shared conflict path'
+ ( INOINK_DEV_DIR="$WORK-alias/dev profile" run2 ) && fail 'ancestor alias bypassed shared lock' || :
+ grep -Fq "$profile_lock" "$WORK/out" || fail 'alias conflict did not report canonical lock'
+ kill -s TERM "$launcher"
+ IFS=' ' read -r event stopped_pid <&3
+ [ "$event" = term ] && [ "$stopped_pid" = "$pid" ] || fail 'live signal forwarding'
+ [ "$(cat "$lock/pid")" = "$launcher" ] && [ "$(cat "$profile_lock/pid")" = "$launcher" ] || fail 'live locks released before reap'
+) &
+controller=$!
+status=0; CHILD_WAIT=1 run || status=$?
+signal_child=$(cat "$WORK/signal-child")
+wait "$controller" || fail 'live signal controller'; controller=
+[ "$status" = 23 ] || fail "live child status: $status"
+! kill -0 "$signal_child" 2>/dev/null || fail 'live child not reaped'; signal_child=
+[ ! -e "$lock" ] && [ ! -e "$profile_lock" ] || fail 'live locks not released'
+exec 3>&- 4>&-
+rm "$WORK-alias"
+
+# Canonical identity rejects lexical aliases and profiles in or above checkouts,
+# including an unrelated real Git worktree, before building or creating paths.
+mkdir -p "$WORK/git-origin" "$WORK/git-worktree"
+git -C "$WORK/git-origin" init -q
+git -C "$WORK/git-origin" -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m initial
+rmdir "$WORK/git-worktree"
+git -C "$WORK/git-origin" worktree add -q "$WORK/git-worktree" -b preview-test
+for bad in "$WORK/./profile" "$WORK/../profile" "$WORK//profile" "$repo/profile" "$repo/.dev/other" "$repo/.dev/simulator/nested" "$repo" "$WORK" "$WORK/git-worktree/nested/profile"; do
+ : > "$log"
+ status=0; ( INOINK_DEV_DIR="$bad" run ) || status=$?
+ [ "$status" = 2 ] || fail "unsafe canonical profile accepted: $bad ($status)"
+ [ ! -s "$log" ] || fail "unsafe profile ran build commands: $bad"
+ [ ! -e "$WORK/git-worktree/nested" ] || fail 'validation created worktree directories'
+done
+
+# A linked data directory must never be followed, chmodded, or opened.
+mkdir -p "$WORK/data-link-profile" "$WORK/data-link-target"
+printf 'dummy credential\n' > "$WORK/data-link-target/credentials.json"
+chmod 755 "$WORK/data-link-target"
+ln -s "$WORK/data-link-target" "$WORK/data-link-profile/data"
+: > "$log"
+( INOINK_DEV_DIR="$WORK/data-link-profile" run ) && fail 'live data symlink accepted' || :
+[ "$(ls -ld "$WORK/data-link-target" | cut -c1-10)" = drwxr-xr-x ] || fail 'data symlink target permissions changed'
+[ "$(cat "$WORK/data-link-target/credentials.json")" = 'dummy credential' ] || fail 'data symlink target changed'
+! grep -q '^emulator ' "$log" || fail 'data symlink launched emulator'
+
+# Refuse to open or replace live-looking sample and snapshot directories.
+# Keep byte checks independent of diagnostic wording and of the snapshot auth.
+for kind in marker credentials credential-link; do
+ rm -rf "$state"
+ mkdir -p "$state/data"
+ printf 'sample sentinel\n' > "$state/data/db"
+ case $kind in
+  marker) printf 'marker\n' > "$state/.inoink-dev-profile" ;;
+  credentials) printf 'dummy credential\n' > "$state/data/credentials.json" ;;
+  credential-link) ln -s "$WORK/data-link-target/credentials.json" "$state/data/credentials.json" ;;
+ esac
+ for args in '--sample' '--sample --reset'; do
+  : > "$log"
+  # Intentional split of fixed test cases.
+  # shellcheck disable=SC2086
+  run $args && fail "sample accepted $kind: $args" || :
+  [ "$(cat "$state/data/db")" = 'sample sentinel' ] || fail "sample changed $kind data"
+  case $kind in
+   marker) [ "$(cat "$state/.inoink-dev-profile")" = marker ] || fail 'sample marker changed' ;;
+   credentials) [ "$(cat "$state/data/credentials.json")" = 'dummy credential' ] || fail 'sample credentials changed' ;;
+   credential-link) [ -L "$state/data/credentials.json" ] && [ "$(cat "$WORK/data-link-target/credentials.json")" = 'dummy credential' ] || fail 'sample credential link changed' ;;
+  esac
+  ! grep -q '^fixtures\|^emulator ' "$log" || fail 'guarded sample opened'
+ done
+done
+for kind in marker credentials credential-link; do
+ rm -rf "$real/state"
+ mkdir -p "$real/state/data"
+ printf 'snapshot sentinel\n' > "$real/state/data/db"
+ touch "$real/state/data/preview-sandbox.json"
+ case $kind in
+  marker) printf 'marker\n' > "$real/state/.inoink-dev-profile" ;;
+  credentials) printf 'dummy credential\n' > "$real/state/data/credentials.json" ;;
+  credential-link) ln -s "$WORK/data-link-target/credentials.json" "$real/state/data/credentials.json" ;;
+ esac
+ : > "$log"
+ run --inoreader --refresh && fail "snapshot refresh accepted $kind" || :
+ [ "$(cat "$real/state/data/db")" = 'snapshot sentinel' ] || fail "snapshot refresh changed $kind data"
+ case $kind in
+  marker) [ "$(cat "$real/state/.inoink-dev-profile")" = marker ] || fail 'snapshot marker changed' ;;
+  credentials) [ "$(cat "$real/state/data/credentials.json")" = 'dummy credential' ] || fail 'snapshot credentials changed' ;;
+  credential-link) [ -L "$real/state/data/credentials.json" ] && [ "$(cat "$WORK/data-link-target/credentials.json")" = 'dummy credential' ] || fail 'snapshot credential link changed' ;;
+ esac
+ ! grep -q '^emulator ' "$log" || fail 'guarded snapshot opened'
+done
+[ -f "$INOINK_DEV_DIR/.inoink-dev-profile" ] || fail 'live profile marker missing'
+
+# Git discovery must ignore hostile inherited repository and configuration state.
+for hostile in GIT_DIR GIT_WORK_TREE GIT_CEILING_DIRECTORIES; do
+ : > "$log"
+ status=0
+ ( export "$hostile=$WORK/nonexistent"; INOINK_DEV_DIR="$WORK/git-worktree/hidden/profile" run ) || status=$?
+ [ "$status" = 2 ] || fail "hostile $hostile bypassed worktree guard: $status"
+ [ ! -e "$WORK/git-worktree/hidden" ] && [ ! -s "$log" ] || fail "hostile $hostile caused side effects"
+done
+: > "$log"
+status=0; ( FAIL_GIT_PROBE=1 INOINK_DEV_DIR="$WORK/git-probe-failure/profile" run ) || status=$?
+[ "$status" = 2 ] || fail "unexpected git failure accepted: $status"
+[ ! -e "$WORK/git-probe-failure" ] && [ ! -s "$log" ] || fail 'git probe failure caused side effects'
+
+# Only exercise case aliases when this filesystem actually resolves them.
+case_repo="$WORK/REPO WITH SPACES"
+if [ "$case_repo" != "$repo" ] && [ -d "$case_repo" ] && [ "$case_repo" -ef "$repo" ]; then
+ for bad in "$case_repo/new/profile" "$WORK/REPO WITH SPACES"; do
+  : > "$log"; status=0; ( INOINK_DEV_DIR="$bad" run ) || status=$?
+  [ "$status" = 2 ] && [ ! -s "$log" ] || fail "case alias accepted: $bad"
+ done
+ [ ! -e "$repo/new" ] || fail 'case alias created directories'
+else
+ echo 'case-insensitive filesystem alias test skipped'
+fi
+
+for bad in "$WORK/reserved.run.lock" "$WORK/reserved.run.lock/nested/profile"; do
+ : > "$log"; status=0; ( INOINK_DEV_DIR="$bad" run ) || status=$?
+ [ "$status" = 2 ] && [ ! -s "$log" ] || fail "reserved lock path accepted: $bad"
+ [ ! -e "$WORK/reserved.run.lock" ] || fail 'reserved path created'
+done
+for kind in marker credentials credential-link; do
+ mkdir -p "$profile_lock/data"
+ case $kind in
+  marker) printf 'marker\n' > "$profile_lock/.inoink-dev-profile" ;;
+  credentials) printf 'dummy credential\n' > "$profile_lock/data/credentials.json" ;;
+  credential-link) ln -s "$WORK/data-link-target/credentials.json" "$profile_lock/data/credentials.json" ;;
+ esac
+ run && fail "profile-containing lock accepted: $kind" || :
+ grep -iq 'live profile data' "$WORK/out" && grep -iq 'not safe to delete' "$WORK/out" || fail 'missing unsafe lock warning'
+ ! grep -iq 'remove.*lock\|delete.*lock' "$WORK/out" || fail 'unsafe lock deletion advice'
+ [ -d "$profile_lock" ] || fail 'profile-containing lock removed'
+ case $kind in
+  marker) [ "$(cat "$profile_lock/.inoink-dev-profile")" = marker ] || fail 'lock marker changed' ;;
+  credentials) [ "$(cat "$profile_lock/data/credentials.json")" = 'dummy credential' ] || fail 'lock credentials changed' ;;
+  credential-link) [ -L "$profile_lock/data/credentials.json" ] && [ "$(cat "$WORK/data-link-target/credentials.json")" = 'dummy credential' ] || fail 'lock credential link changed' ;;
+ esac
+ rm -rf "$profile_lock"
+done
+
+# A destination appearing at mv time must never be silently adopted or cleaned.
+for collision in publish archive; do
+ rm -rf "$legacy" "$legacy.migrated" "$WORK/collision-$collision"
+ mkdir -p "$legacy/data"; printf 'source\n' > "$legacy/data/db"
+ dest="$WORK/collision-$collision/profile"
+ case $collision in publish) collision_dest=$dest ;; archive) collision_dest=$legacy.migrated ;; esac
+ : > "$log"
+ ( COLLIDE_MV_DEST="$collision_dest" INOINK_DEV_DIR="$dest" run ) && fail "$collision collision accepted" || :
+ [ "$(cat "$collision_dest/sentinel")" = collision ] || fail "$collision collision destination changed"
+ ! grep -q '^emulator ' "$log" || fail "$collision collision launched emulator"
+ grep -Fq "$collision_dest" "$WORK/out" || fail "$collision collision location not reported"
+ case $collision in
+  publish)
+   [ "$(cat "$legacy/data/db")" = source ] || fail 'publication collision lost source'
+   find "$dest" -name db -type f | grep -q . || fail 'publication collision lost copied data'
+   [ ! -e "$legacy.migrated" ] || fail 'publication collision archived source' ;;
+  archive)
+   [ "$(cat "$dest/data/db")" = source ] || fail 'archive collision lost published profile'
+   find "$legacy.migrated" -name db -type f | grep -q . || fail 'archive collision lost legacy source' ;;
+ esac
+done
+rm -rf "$legacy" "$legacy.migrated"
 echo 'preview-macos tests passed'

@@ -1,5 +1,28 @@
 use sha2::{Digest, Sha256};
 
+/// Normalize a web address without retaining a fragment or credentials.
+pub fn normalize_web_page_url(input: &str) -> crate::error::Result<String> {
+    let invalid = || crate::error::Error::InvalidRequest("Enter a valid HTTP or HTTPS web address".into());
+    let input = input.trim();
+    if input.len() > 8192 {
+        return Err(invalid());
+    }
+    let (_, authority) = input.split_once("://").ok_or_else(invalid)?;
+    if authority.split(['/', '?', '#']).next().unwrap_or_default().contains('@') {
+        return Err(invalid());
+    }
+    let mut url = url::Url::parse(input).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid());
+    }
+    url.set_fragment(None);
+    let normalized: String = url.into();
+    if normalized.len() > 8192 {
+        return Err(invalid());
+    }
+    Ok(normalized)
+}
+
 /// Lowercase hex SHA-256.
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
@@ -88,6 +111,20 @@ pub fn shorten(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_web_page_addresses() {
+        assert_eq!(normalize_web_page_url(" HTTPS://Example.COM:443/a?q=1#part ").unwrap(), "https://example.com/a?q=1");
+        for input in
+            ["", "http:example.com", "ftp://example.com/", "https://u:p@example.com/", "https://@example.com/", "/relative", "https://"]
+        {
+            assert!(normalize_web_page_url(input).is_err(), "{input}");
+        }
+        assert!(normalize_web_page_url(&format!("https://example.com/{}", "a".repeat(8192))).is_err());
+        let expanded = format!("https://example.com/{}", "é".repeat(2000));
+        assert!(expanded.len() < 8192);
+        assert!(normalize_web_page_url(&expanded).is_err());
+    }
 
     #[test]
     fn decodes_entities() {

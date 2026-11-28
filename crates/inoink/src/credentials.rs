@@ -91,7 +91,7 @@ impl FileCredentials {
         FileCredentials { path: data_dir.join(CREDENTIALS), lock: Mutex::new(()), expect_user: None }
     }
 
-    /// A store whose `save` refuses to write once the file holds another account.
+    /// A store whose token loads and saves reject credentials belonging to another account.
     pub fn for_account(data_dir: &Path, user_id: &str) -> FileCredentials {
         let mut f = FileCredentials::new(data_dir);
         f.expect_user = Some(user_id.to_string()).filter(|u| !u.is_empty());
@@ -125,7 +125,11 @@ impl FileCredentials {
 
 impl TokenStore for FileCredentials {
     fn load(&self) -> Result<Option<Tokens>> {
-        Ok(self.load_credentials()?.map(|c| c.tokens()))
+        match self.load_credentials()? {
+            Some(c) if self.expect_user.as_deref().is_some_and(|u| c.user_id != u) => Err(Error::NeedsAuthorization),
+            Some(c) => Ok(Some(c.tokens())),
+            None => Ok(None),
+        }
     }
 
     /// Replaces only the token fields; the app credentials are kept.
@@ -139,5 +143,33 @@ impl TokenStore for FileCredentials {
         c.expires_at = t.expires_at;
         c.scope = t.scope.clone();
         self.save_credentials(&c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_load_respects_bound_account_and_allows_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let unbound = FileCredentials::new(dir.path());
+        let bound = FileCredentials::for_account(dir.path(), "A");
+        assert!(bound.load().unwrap().is_none());
+        let cfg = AppConfig::new("client", "secret", "http://localhost/cb");
+        let tokens = Tokens { access_token: "b-access".into(), refresh_token: "b-refresh".into(), expires_at: 123, scope: String::new() };
+        let mut credentials = Credentials::new(&cfg, &tokens);
+        credentials.user_id = "B".into();
+        unbound.save_credentials(&credentials).unwrap();
+        assert!(matches!(bound.load(), Err(Error::NeedsAuthorization)));
+        assert_eq!(unbound.load_credentials().unwrap().unwrap().user_id, "B");
+        assert_eq!(unbound.load().unwrap().unwrap().refresh_token, "b-refresh");
+        credentials.user_id = "A".into();
+        credentials.access_token = "rotated-access".into();
+        credentials.refresh_token = "rotated-refresh".into();
+        unbound.save_credentials(&credentials).unwrap();
+        let loaded = bound.load().unwrap().unwrap();
+        assert_eq!(loaded.access_token, "rotated-access");
+        assert_eq!(loaded.refresh_token, "rotated-refresh");
     }
 }

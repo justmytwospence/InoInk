@@ -16,6 +16,7 @@ pub mod snapshot;
 pub mod store;
 pub mod sync;
 pub mod util;
+pub mod web;
 
 /// The InoInk version shown in About and Status.
 /// The release version. Release and dev builds set `INOINK_VERSION` (see `scripts/version.sh`);
