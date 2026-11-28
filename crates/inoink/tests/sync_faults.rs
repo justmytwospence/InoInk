@@ -7,11 +7,14 @@ use inoink::cache::{Cache, CacheConfig};
 use inoink::content::images::{Fetched, Fetcher};
 use inoink::error::Result;
 use inoink::model::*;
+use inoink::runtime::{self, Handle, Lifecycle, Options, SyncStatus, Update, MAX_FAILURES};
 use inoink::store::Store;
 use inoink::sync::*;
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use url::Url;
 
@@ -940,4 +943,400 @@ fn saving_downloads_the_article_on_the_local_sync() {
     assert_eq!(rep.error, None);
     assert!(rep.cached >= 1);
     assert!(r.engine.store.download_state(ArticleId(11)).unwrap().readable_offline());
+}
+
+fn queue_page(r: &mut Rig, url: &str) {
+    r.engine.store.enqueue_org("save_web_page", &serde_json::json!({"url": url}).to_string()).unwrap();
+}
+
+fn start_worker(engine: SyncEngine, dir: &Path, previous: Option<Handle>) -> (Handle, Receiver<Update>) {
+    let path = dir.join("db.sqlite");
+    let (tx, rx) = channel();
+    let opts = Options { settle: Duration::ZERO, ..Default::default() };
+    let handle = runtime::start_with_predecessor(engine, "42", Box::new(move || Store::open(&path, "42")), tx, opts, previous);
+    (handle, rx)
+}
+
+fn next_worker_cycle(updates: &Receiver<Update>) -> CycleReport {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        match updates.recv_timeout(end.saturating_duration_since(Instant::now())).expect("worker cycle") {
+            Update::Cycle(rep) => return rep,
+            Update::Status(SyncStatus::Stopped) => panic!("worker stopped"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn web_page_save_is_acknowledged_and_hydrated_in_local_cycle() {
+    let mut r = rig();
+    queue_page(&mut r, "https://example.org/page");
+    let rep = r.engine.run_cycle(Reason::Local);
+    assert_eq!(rep.error, None);
+    assert_eq!(rep.org_done, 1);
+    assert!(r.engine.store.web_pages_pending_contents().unwrap().is_empty());
+    assert!(r.engine.store.has_article(ArticleId(1)).unwrap());
+    assert_eq!(r.fake.count("save-web-page"), 1);
+}
+
+#[test]
+fn web_page_offline_retries_but_unknown_outcomes_do_not() {
+    let mut r = rig();
+    queue_page(&mut r, "https://example.org/page");
+    r.fake.fail("/save-web-page", Kind::Offline, 1);
+    assert_eq!(r.engine.run_cycle(Reason::Local).error, Some(SyncError::Offline));
+    assert_eq!(r.engine.store.org_ops().unwrap()[0].state, "pending");
+    r.fake.fail("/save-web-page", Kind::LostResponse, 1);
+    let rep = r.engine.run_cycle(Reason::Local);
+    assert_eq!(rep.web_page_errors.len(), 1);
+    assert_eq!(r.engine.store.org_ops().unwrap()[0].state, "failed");
+    r.fake.clear_log();
+    r.restart();
+    r.engine.run_cycle(Reason::Local);
+    assert_eq!(r.fake.count("save-web-page"), 0);
+}
+
+#[test]
+fn refresh_failure_leaves_save_pending_before_dispatch_and_after_401() {
+    for after_401 in [false, true] {
+        let mut r = rig();
+        queue_page(&mut r, "https://example.org/page");
+        if after_401 {
+            r.fake.fail("/save-web-page", Kind::Status(401), 1);
+        } else {
+            r.clock.advance(3600);
+        }
+        r.fake.fail("/oauth2/token", Kind::Status(503), 1);
+        assert!(r.engine.run_cycle(Reason::Local).error.is_some());
+        assert_eq!(r.engine.store.org_ops().unwrap()[0].state, "pending");
+        let before = r.fake.count("save-web-page");
+        assert_eq!(before, usize::from(after_401));
+        r.restart();
+        assert_eq!(r.engine.run_cycle(Reason::Local).error, None);
+        assert_eq!(r.fake.count("save-web-page"), before + 1);
+        assert!(r.engine.store.org_ops().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn shutdown_during_blocked_refresh_leaves_save_pending_before_dispatch_and_after_401() {
+    for after_401 in [false, true] {
+        let mut r = rig();
+        queue_page(&mut r, "https://example.org/page");
+        if after_401 {
+            r.fake.fail("/save-web-page", Kind::Status(401), 1);
+        } else {
+            r.clock.advance(3600);
+        }
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel();
+        r.fake.fail(
+            "/oauth2/token",
+            Kind::Hook(Box::new(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).expect("release token refresh");
+            })),
+            1,
+        );
+        let Rig { dir, fake, clock, tokens, engine } = r;
+        let store = Store::open(&dir.path().join("db.sqlite"), "42").unwrap();
+        let (old, updates) = start_worker(engine, dir.path(), None);
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("token refresh started");
+        old.request_shutdown();
+        assert_eq!(store.org_ops().unwrap()[0].state, "pending");
+        release_tx.send(()).unwrap();
+        let rep = next_worker_cycle(&updates);
+        assert_eq!(rep.error, None, "after 401: {after_401}");
+        assert_eq!(rep.org_done, 0);
+        assert!(rep.web_page_errors.is_empty());
+        assert_eq!(store.org_ops().unwrap()[0].state, "pending");
+        assert_eq!(fake.count("/save-web-page"), usize::from(after_401));
+        assert!(fake.with(|s| s.arts.is_empty()));
+
+        let engine = build(dir.path(), &fake, &clock, &tokens, SyncConfig::default());
+        let (successor, updates) = start_worker(engine, dir.path(), Some(old));
+        let rep = next_worker_cycle(&updates);
+        assert_eq!(rep.error, None);
+        assert_eq!(rep.org_done, 1);
+        assert!(rep.web_page_errors.is_empty());
+        assert!(store.org_ops().unwrap().is_empty());
+        assert_eq!(fake.count("/save-web-page"), usize::from(after_401) + 1);
+        successor.shutdown();
+    }
+}
+
+#[test]
+fn web_page_in_flight_recovery_never_resends() {
+    let mut r = rig();
+    queue_page(&mut r, "https://example.org/page");
+    queue_page(&mut r, "https://example.org/second");
+    let op = r.engine.store.pending_org().unwrap()[0].id;
+    assert!(r.engine.store.claim_org(op).unwrap());
+    r.restart();
+    let rep = r.engine.run_cycle(Reason::Local);
+    assert_eq!(rep.web_page_errors.len(), 1);
+    assert_eq!(r.fake.count("save-web-page"), 1);
+    assert_eq!(r.engine.store.org_ops().unwrap()[0].state, "failed");
+    r.engine.run_cycle(Reason::Local);
+    assert_eq!(r.fake.count("save-web-page"), 1);
+}
+
+#[test]
+fn acknowledgement_failure_leaves_only_dispatched_save_uncertain() {
+    let mut r = rig();
+    queue_page(&mut r, "https://example.org/first");
+    queue_page(&mut r, "https://example.org/second");
+    r.engine.store.set_meta("saved_web_pages_pending_contents", "invalid").unwrap();
+    assert!(r.engine.run_cycle(Reason::Local).error.is_some());
+    let ops = r.engine.store.org_ops().unwrap();
+    assert_eq!((ops[0].state.as_str(), ops[1].state.as_str()), ("in_flight", "pending"));
+    assert_eq!(r.fake.count("save-web-page"), 1);
+    r.engine.store.set_meta("saved_web_pages_pending_contents", "[]").unwrap();
+    r.restart();
+    let rep = r.engine.run_cycle(Reason::Local);
+    assert_eq!(rep.web_page_errors.len(), 1);
+    assert_eq!(r.fake.count("save-web-page"), 2);
+    assert_eq!(r.engine.store.org_ops().unwrap().len(), 1);
+    r.engine.run_cycle(Reason::Local);
+    assert_eq!(r.fake.count("save-web-page"), 2);
+}
+
+#[test]
+fn web_page_content_failure_retries_get_not_save() {
+    let mut r = rig();
+    queue_page(&mut r, "https://example.org/page");
+    r.fake.fail("/stream/contents/", Kind::Offline, 1);
+    let rep = r.engine.run_cycle(Reason::Local);
+    assert_eq!(rep.error, None);
+    assert_eq!(rep.web_page_errors.len(), 1);
+    assert_eq!(r.engine.store.web_pages_pending_contents().unwrap().len(), 1);
+    r.fake.clear_log();
+    r.restart();
+    assert_eq!(r.engine.run_cycle(Reason::Local).error, None);
+    assert_eq!(r.fake.count("save-web-page"), 0);
+    assert!(r.engine.store.web_pages_pending_contents().unwrap().is_empty());
+}
+
+#[test]
+fn web_page_refusal_is_terminal_and_reported() {
+    for status in [402, 403, 404] {
+        let mut r = rig();
+        queue_page(&mut r, "https://example.org/page");
+        r.fake.fail("/save-web-page", Kind::Status(status), 1);
+        let rep = r.engine.run_cycle(Reason::Local);
+        assert_eq!(rep.web_page_errors.len(), 1, "status {status}: {rep:?}");
+        assert_eq!(r.engine.store.org_ops().unwrap()[0].state, "failed");
+    }
+}
+
+#[test]
+fn saved_page_refresh_resumes_capped_listing_and_respects_interval() {
+    let mut r = rig_with(SyncConfig { starred_fetch_pages: 1, ..Default::default() });
+    for id in 1..=3 {
+        r.fake.art(id, usec(id as i64), FEED);
+        r.fake.with(|s| s.arts.get_mut(&id).unwrap().starred = true);
+    }
+    r.fake.with(|s| s.page_cap = 1);
+    r.engine.store.set_web_pages_pending_contents(&[ArticleId(3)].into_iter().collect()).unwrap();
+    let first = r.engine.run_cycle(Reason::Local);
+    assert!(first.incomplete.contains(&"saved pages"));
+    assert_eq!(r.engine.store.get_meta("saved_web_pages_contents_cursor").unwrap().as_deref(), Some("c1"));
+    r.fake.clear_log();
+    r.engine.run_cycle(Reason::Local);
+    assert_eq!(r.fake.count("/stream/contents/"), 0);
+    r.engine.run_cycle(Reason::Explicit);
+    assert_eq!(r.engine.store.web_pages_pending_contents().unwrap().len(), 1);
+    r.engine.run_cycle(Reason::Explicit);
+    assert!(r.engine.store.web_pages_pending_contents().unwrap().is_empty());
+    assert!(r.engine.store.has_article(ArticleId(3)).unwrap());
+}
+
+#[test]
+fn saved_page_repeated_continuation_is_bounded() {
+    let mut r = rig();
+    r.fake.art(1, usec(1), FEED);
+    r.fake.with(|s| s.arts.get_mut(&1).unwrap().starred = true);
+    r.engine.store.set_web_pages_pending_contents(&[ArticleId(99)].into_iter().collect()).unwrap();
+    r.fake.fail("/stream/contents/", Kind::LoopToken, 2);
+    let rep = r.engine.run_cycle(Reason::Local);
+    assert_eq!(rep.error, None);
+    assert_eq!(rep.web_page_errors.len(), 1);
+    assert_eq!(r.fake.count("/stream/contents/"), 2);
+    assert_eq!(r.engine.store.web_pages_pending_contents().unwrap().len(), 1);
+    assert_eq!(r.engine.store.get_meta("saved_web_pages_contents_cursor").unwrap().as_deref(), Some(""));
+    r.fake.clear_log();
+    r.engine.run_cycle(Reason::Local);
+    assert_eq!(r.fake.count("/stream/contents/"), 0);
+    r.engine.run_cycle(Reason::Explicit);
+    assert!(r.fake.log().iter().find(|s| s.contains("/stream/contents/")).is_some_and(|s| !s.contains("c=same")));
+}
+
+#[test]
+fn rejected_saved_page_cursor_does_not_block_cache_or_normal_sync() {
+    let mut r = rig();
+    seed(&r);
+    r.full();
+    r.fake.art(11, OLD_TS, FEED);
+    r.engine.browse(&Collection::All, None).unwrap();
+    r.engine.store.apply_intent(ArticleId(11), &Membership::Starred, true).unwrap();
+    r.engine.store.set_web_pages_pending_contents(&[ArticleId(99)].into_iter().collect()).unwrap();
+    r.engine.store.set_meta("saved_web_pages_contents_cursor", "expired").unwrap();
+    r.fake.fail("/stream/contents/", Kind::Status(400), 1);
+    let rep = r.engine.run_cycle(Reason::Local);
+    assert_eq!(rep.error, None);
+    assert_eq!(rep.web_page_errors.len(), 1);
+    assert!(r.engine.store.download_state(ArticleId(11)).unwrap().readable_offline());
+    assert_eq!(r.engine.store.get_meta("saved_web_pages_contents_cursor").unwrap().as_deref(), Some(""));
+    assert_eq!(r.engine.store.web_pages_pending_contents().unwrap().len(), 1);
+    r.fake.clear_log();
+    r.engine.run_cycle(Reason::Local);
+    assert_eq!(r.fake.count("/stream/contents/"), 0);
+    let rep = r.engine.run_cycle(Reason::Explicit);
+    assert_eq!(rep.error, None);
+    assert!(r.fake.log().iter().find(|s| s.contains("/stream/contents/")).is_some_and(|s| !s.contains("expired")));
+}
+
+#[test]
+fn malformed_saved_page_metadata_warns_without_overwriting_or_stopping_sync() {
+    let mut r = rig();
+    seed(&r);
+    r.engine.store.set_meta("saved_web_pages_pending_contents", "invalid").unwrap();
+    for _ in 0..3 {
+        let rep = r.engine.run_cycle(Reason::Wake);
+        assert_eq!(rep.error, None);
+        assert!(rep.incomplete.contains(&"saved pages"));
+        assert_eq!(rep.web_page_errors, ["The page was saved, but its content could not be downloaded. Sync again to retry."]);
+        r.clock.advance(901);
+    }
+    assert_eq!(r.engine.store.get_meta("saved_web_pages_pending_contents").unwrap().as_deref(), Some("invalid"));
+    assert!(r.fake.count("/unread-count") >= 3);
+    assert!(r.engine.store.download_state(ArticleId(1)).unwrap().readable_offline());
+}
+
+#[test]
+fn saved_page_refresh_failure_does_not_block_full_reconciliation() {
+    let mut r = rig();
+    seed(&r);
+    r.engine.store.set_web_pages_pending_contents(&[ArticleId(99)].into_iter().collect()).unwrap();
+    r.engine.store.set_meta("saved_web_pages_contents_cursor", "expired").unwrap();
+    r.fake.fail("/stream/contents/", Kind::Status(400), 1);
+    let rep = r.engine.run_cycle(Reason::Explicit);
+    assert_eq!(rep.error, None);
+    assert_eq!(rep.web_page_errors.len(), 1);
+    assert!(r.fake.count("/unread-count") > 0);
+    assert!(r.engine.store.has_article(ArticleId(1)).unwrap());
+    assert_eq!(r.engine.store.get_meta("saved_web_pages_contents_cursor").unwrap().as_deref(), Some(""));
+}
+
+const STARRED_CONTENTS: &str = "/stream/contents/user%2F-%2Fstate%2Fcom.google%2Fstarred";
+
+#[test]
+fn persistent_starred_contents_outage_does_not_stop_due_cycles_with_pending_saved_page() {
+    let mut r = rig();
+    let pending = [ArticleId(99)].into_iter().collect();
+    r.engine.store.set_web_pages_pending_contents(&pending).unwrap();
+    r.fake.art(99, OLD_TS, FEED);
+    r.fake.with(|s| {
+        let saved = s.arts.get_mut(&99).unwrap();
+        saved.starred = true;
+        saved.read = true;
+    });
+    r.fake.fail(STARRED_CONTENTS, Kind::Status(503), usize::MAX);
+    r.fake.art(1, usec(1), FEED);
+
+    let Rig { dir, fake, clock, engine, .. } = r;
+    let store = Store::open(&dir.path().join("db.sqlite"), "42").unwrap();
+    let (handle, updates) = start_worker(engine, dir.path(), None);
+    for cycle in 1..=MAX_FAILURES + 1 {
+        if cycle > 1 {
+            clock.advance(SyncConfig::default().progress_interval_secs + 1);
+            fake.art(u64::from(cycle), clock.now() * 1_000_000, FEED);
+            // A network event schedules a due cycle without resetting the worker's failure count.
+            handle.set_lifecycle(Lifecycle::NetworkUp);
+        }
+        let rep = next_worker_cycle(&updates);
+        assert_eq!(rep.error, None, "{rep:?}");
+        assert!(!rep.skipped_interval);
+        for name in ["saved pages", "starred", "progress"] {
+            assert!(rep.incomplete.contains(&name), "{rep:?}");
+        }
+        assert_eq!(rep.web_page_errors, ["The page was saved, but its content could not be downloaded. Sync again to retry."]);
+        assert!(rep.reconciled.contains(&"unread"));
+        assert!(store.download_state(ArticleId(u64::from(cycle))).unwrap().readable_offline());
+        assert!(!store.has_article(ArticleId(99)).unwrap());
+        assert_eq!(store.web_pages_pending_contents().unwrap(), pending);
+        // Hydration, normal starred membership, and progress all reached the failing endpoint.
+        assert_eq!(fake.count(STARRED_CONTENTS), cycle as usize * 3);
+    }
+    assert_eq!(fake.count("/save-web-page"), 0);
+    handle.shutdown();
+}
+
+#[test]
+fn starred_contents_failure_without_hydration_failure_still_fails_cycle() {
+    for starred_known in [false, true] {
+        let mut r = rig();
+        seed(&r);
+        if starred_known {
+            assert_eq!(r.full().error, None);
+            // Membership is unchanged; progress will make the failing request instead.
+        }
+        r.fake.clear_log();
+        r.fake.fail(STARRED_CONTENTS, Kind::Status(503), usize::MAX);
+        let rep = r.full();
+        assert_eq!(rep.error, Some(SyncError::Other("retryable: server error 503".into())), "{rep:?}");
+        assert!(rep.web_page_errors.is_empty());
+        assert_eq!(r.fake.count(STARRED_CONTENTS), 1);
+        assert_eq!(rep.unchanged.contains(&"starred"), starred_known);
+        assert_eq!(rep.reconciled.contains(&"unread") || rep.unchanged.contains(&"unread"), starred_known);
+    }
+}
+
+#[test]
+fn web_page_server_error_is_uncertain_and_quota_remains_pending() {
+    let mut r = rig();
+    queue_page(&mut r, "https://example.org/page");
+    r.fake.fail("/save-web-page", Kind::Status(500), 1);
+    let rep = r.engine.run_cycle(Reason::Local);
+    assert_eq!(rep.web_page_errors.len(), 1);
+    assert_eq!(r.engine.store.org_ops().unwrap()[0].state, "failed");
+    r.fake.clear_log();
+    r.engine.run_cycle(Reason::Local);
+    assert_eq!(r.fake.count("save-web-page"), 0);
+
+    let mut r = rig();
+    queue_page(&mut r, "https://example.org/other");
+    r.fake.fail("/save-web-page", Kind::Status(429), 1);
+    let rep = r.engine.run_cycle(Reason::Local);
+    assert!(matches!(rep.error, Some(SyncError::QuotaPaused { .. })));
+    assert_eq!(r.engine.store.org_ops().unwrap()[0].state, "pending");
+}
+
+#[test]
+fn new_page_save_resets_content_refresh_interval() {
+    let mut r = rig();
+    r.engine.store.set_web_pages_pending_contents(&[ArticleId(99)].into_iter().collect()).unwrap();
+    r.engine.run_cycle(Reason::Local);
+    r.fake.clear_log();
+    queue_page(&mut r, "https://example.org/new");
+    let rep = r.engine.run_cycle(Reason::Local);
+    assert_eq!(rep.error, None);
+    assert_eq!(r.fake.count("/stream/contents/"), 1);
+    assert!(r.engine.store.has_article(ArticleId(1)).unwrap());
+    assert_eq!(r.engine.store.web_pages_pending_contents().unwrap().len(), 1);
+}
+
+#[test]
+fn malformed_save_response_never_resends() {
+    let mut r = rig();
+    queue_page(&mut r, "https://example.org/page");
+    r.fake.fail("/save-web-page", Kind::ResponseBody("<html>not an id</html>".into()), 1);
+    let rep = r.engine.run_cycle(Reason::Local);
+    assert_eq!(rep.web_page_errors.len(), 1);
+    assert_eq!(r.engine.store.org_ops().unwrap()[0].state, "failed");
+    r.fake.clear_log();
+    r.restart();
+    r.engine.run_cycle(Reason::Local);
+    assert_eq!(r.fake.count("save-web-page"), 0);
 }

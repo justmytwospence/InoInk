@@ -124,6 +124,7 @@ pub struct CycleReport {
     pub requests: u64,
     /// Links sent (or refused) to other services during this pass.
     pub shares: Vec<ShareResult>,
+    pub web_page_errors: Vec<String>,
     pub error: Option<SyncError>,
 }
 
@@ -175,6 +176,10 @@ impl SyncEngine {
             free_space: Arc::new(|| None),
             sharer: None,
         }
+    }
+
+    pub fn reload_tokens(&self) -> Result<()> {
+        self.api.reload_tokens()
     }
 
     pub fn with_sleep(mut self, f: Arc<dyn Fn(std::time::Duration) + Send + Sync>) -> SyncEngine {
@@ -417,12 +422,72 @@ impl SyncEngine {
 
     pub fn flush_org(&mut self, prio: Priority, rep: &mut CycleReport) -> Result<()> {
         let api = self.api.with_priority(prio);
-        let ops = self.store.begin_org()?;
+        let ops = self.store.pending_org()?;
         let mut stop: Option<Error> = None;
         let mut touched = false;
         for op in ops {
             if stop.is_some() || self.cancelled() {
-                self.store.set_org_state(op.id, "pending", "")?;
+                break;
+            }
+            if op.kind == "save_web_page" {
+                let payload: serde_json::Value = serde_json::from_str(&op.payload)?;
+                let url = payload["url"].as_str().unwrap_or_default();
+                let mut callback_failed = false;
+                let mut unclaimed = false;
+                let mut cancelled_before_dispatch = false;
+                let result = api.save_web_page_with_dispatch(url, |dispatching| {
+                    let result = if dispatching {
+                        // Token refresh can block after the loop's earlier cancellation check.
+                        if self.cancelled() {
+                            cancelled_before_dispatch = true;
+                            return Err(Error::Offline);
+                        }
+                        self.store.claim_org(op.id).and_then(|claimed| {
+                            if claimed {
+                                Ok(())
+                            } else {
+                                unclaimed = true;
+                                Err(Error::Storage("operation was not claimed".into()))
+                            }
+                        })
+                    } else {
+                        self.store.set_org_state(op.id, "pending", "")
+                    };
+                    callback_failed = result.is_err();
+                    result
+                });
+                if cancelled_before_dispatch {
+                    break;
+                }
+                if unclaimed {
+                    continue;
+                }
+                if callback_failed {
+                    return result.map(|_| ());
+                }
+                match result {
+                    Ok(id) => {
+                        self.store.acknowledge_web_page_save(op.id, id)?;
+                        rep.org_done += 1;
+                    }
+                    Err(Error::UnknownOutcome(_)) => {
+                        let message = "The page may have been saved. Check Read later before trying again.";
+                        self.store.set_org_state(op.id, "failed", message)?;
+                        rep.web_page_errors.push(message.into());
+                    }
+                    Err(Error::InvalidRequest(_)) | Err(Error::PermissionDenied(_)) | Err(Error::Unsupported(_)) => {
+                        let message = "Could not save page to Read later: Inoreader refused the request.";
+                        self.store.set_org_state(op.id, "failed", message)?;
+                        rep.web_page_errors.push(message.into());
+                    }
+                    Err(e) => {
+                        self.store.set_org_state(op.id, "pending", "")?;
+                        stop = Some(e);
+                    }
+                }
+                continue;
+            }
+            if !self.store.claim_org(op.id)? {
                 continue;
             }
             match self.run_org_op(&api, &op) {
@@ -466,8 +531,17 @@ impl SyncEngine {
     }
 
     /// Resolves operations whose outcome is unknown by inspecting authoritative listings.
-    pub fn reconcile_org(&mut self, prio: Priority) -> Result<()> {
-        let uncertain: Vec<OrgOp> = self.store.org_ops()?.into_iter().filter(|o| o.state == "needs_reconciliation").collect();
+    pub fn reconcile_org(&mut self, prio: Priority, rep: &mut CycleReport) -> Result<()> {
+        let mut uncertain = Vec::new();
+        for op in self.store.org_ops()?.into_iter().filter(|o| o.state == "needs_reconciliation") {
+            if op.kind == "save_web_page" {
+                let message = "The page may have been saved. Check Read later before trying again.";
+                self.store.set_org_state(op.id, "failed", message)?;
+                rep.web_page_errors.push(message.into());
+            } else {
+                uncertain.push(op);
+            }
+        }
         if uncertain.is_empty() {
             return Ok(());
         }
@@ -709,6 +783,73 @@ impl SyncEngine {
             }
         }
         Ok(remaining.len())
+    }
+
+    fn refresh_saved_web_pages(&mut self, reason: Reason, prio: Priority, rep: &mut CycleReport) -> Result<()> {
+        let mut pending = self.store.web_pages_pending_contents()?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        let last = self.store.get_meta("saved_web_pages_contents_refreshed")?.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        if reason != Reason::Explicit && now - last < self.cfg.progress_interval_secs {
+            return Ok(());
+        }
+        let api = self.api.with_priority(prio);
+        let stream = StreamId::new(STATE_STARRED);
+        let mut cont = self.store.get_meta("saved_web_pages_contents_cursor")?.filter(|s| !s.is_empty());
+        let mut seen = BTreeSet::new();
+        if let Some(c) = &cont {
+            seen.insert(c.clone());
+        }
+        for _ in 0..self.cfg.starred_fetch_pages {
+            if self.cancelled() {
+                return Ok(());
+            }
+            let seq = self.store.seq()?;
+            let page = match api.contents(
+                &stream,
+                &ContentsParams {
+                    count: 100,
+                    continuation: cont.clone(),
+                    annotations: true,
+                    summaries: true,
+                    progress: true,
+                    ..Default::default()
+                },
+            ) {
+                Err(e @ Error::InvalidRequest(_)) if cont.is_some() => {
+                    self.store.set_meta("saved_web_pages_contents_cursor", "")?;
+                    self.store.set_meta("saved_web_pages_contents_refreshed", &now.to_string())?;
+                    return Err(e);
+                }
+                result => result?,
+            };
+            for mut rec in page.items {
+                self.strip_folder_labels(&mut rec)?;
+                self.store.upsert_article(&rec, seq)?;
+                pending.remove(&ArticleId(rec.id));
+                rep.fetched += 1;
+            }
+            self.store.set_web_pages_pending_contents(&pending)?;
+            cont = if pending.is_empty() { None } else { page.continuation };
+            if let Some(c) = &cont {
+                if !seen.insert(c.clone()) {
+                    self.store.set_meta("saved_web_pages_contents_cursor", "")?;
+                    self.store.set_meta("saved_web_pages_contents_refreshed", &now.to_string())?;
+                    return Err(Error::Data("repeated saved pages continuation".into()));
+                }
+            }
+            self.store.set_meta("saved_web_pages_contents_cursor", cont.as_deref().unwrap_or(""))?;
+            if cont.is_none() {
+                break;
+            }
+        }
+        if !pending.is_empty() {
+            rep.incomplete.push("saved pages");
+        }
+        self.store.set_meta("saved_web_pages_contents_refreshed", &now.to_string())?;
+        Ok(())
     }
 
     /// Reads the Annotated stream so annotations made elsewhere replace the stored ones. Removed
@@ -1004,12 +1145,6 @@ impl SyncEngine {
         }
     }
 
-    /// Fetches a linked page for the reading view.
-    pub fn fetch_page(&mut self, url: &str) -> Result<std::result::Result<std::path::PathBuf, String>> {
-        let ctl = self.control();
-        self.cache.web_page(self.fetcher.as_ref(), url, &ctl)
-    }
-
     /// Re-downloads the comments of a Hacker News or Lobsters link post.
     pub fn refresh_comments(&mut self, id: ArticleId) -> Result<u32> {
         let ctl = self.control();
@@ -1050,9 +1185,16 @@ impl SyncEngine {
         // Shares first: they use another service, so Inoreader's quota or sign-in never blocks them.
         self.flush_shares(rep)?;
         // Writes next: local intent is the most valuable thing to get to the server.
-        self.reconcile_org(prio)?;
+        self.reconcile_org(prio, rep)?;
         self.flush_org(prio, rep)?;
         self.flush_outbox(prio, rep)?;
+        let saved_content_failed = self.refresh_saved_web_pages(reason, prio, rep).is_err();
+        if saved_content_failed {
+            if !rep.incomplete.contains(&"saved pages") {
+                rep.incomplete.push("saved pages");
+            }
+            rep.web_page_errors.push("The page was saved, but its content could not be downloaded. Sync again to retry.".into());
+        }
         if reason == Reason::Local {
             return self.cache_saved(rep);
         }
@@ -1072,7 +1214,16 @@ impl SyncEngine {
         starred.only_starred = true;
         starred.direct_ids = false;
         let pages = self.cfg.starred_fetch_pages;
-        self.sync_membership(prio, "starred", &Membership::Starred, true, starred, false, pages, &counts, rep)?;
+        let starred = self.sync_membership(prio, "starred", &Membership::Starred, true, starred, false, pages, &counts, rep);
+        // These stages also read starred contents. Don't turn a saved-content outage into a
+        // failed cycle that prevents unrelated unread articles from syncing and caching.
+        if starred.is_err() && saved_content_failed {
+            if !rep.incomplete.contains(&"starred") {
+                rep.incomplete.push("starred");
+            }
+        } else {
+            starred?;
+        }
 
         // Unread: ids not marked read.
         let mut unread = IdsParams::new(StreamId::new(STATE_READING_LIST));
@@ -1083,7 +1234,13 @@ impl SyncEngine {
         let starred_listed = rep.reconciled.contains(&"starred");
         let archived = self.refresh_archive(reason, prio, starred_listed, rep);
         let refreshed = self.refresh_annotations(reason, prio, rep);
-        let progressed = self.refresh_progress(reason, prio, &counts, rep);
+        let mut progressed = self.refresh_progress(reason, prio, &counts, rep);
+        if progressed.is_err() && saved_content_failed {
+            if !rep.incomplete.contains(&"progress") {
+                rep.incomplete.push("progress");
+            }
+            progressed = Ok(());
+        }
         self.cache_pending(rep)?;
         refreshed.and(progressed).and(archived)
     }

@@ -31,9 +31,9 @@ document tests inside the build container, and the install/launcher tests).
 | List views: counts, query order and cap, unread per folder, folder ordering, per-collection defaults, word counts, time left, mark read up to / from here | `crates/inoink/tests/views.rs` (8) | PASS |
 | Preview snapshot: exact read-only allowlist, forbidden writes never reach the network, read scope only, token rotation, bounded and atomic publication, no partial or unreadable snapshots, no private URLs logged | `crates/inoink/tests/snapshot.rs` (23), `crates/inoink-cli/tests/snapshot_pty.rs` (2) | PASS |
 | Highlights: Inoreader offsets (UTF-16) and quote anchoring (hyphenation, repeats, hints, missing text), ids and timestamps, Markdown, HTML (escaping, styles, safe links) and Readwise-shaped export, export file names, style and colour names | `crates/inoink/tests/highlights.rs` (16) | PASS |
-| Documents and views: rooted resources (incl. symlinks), image hit data, offsets under font/rotation change, defaults, Done/Undo/Mark read, opening does not mark read, failed save, frozen list scope, tags, article swipes, page buttons and footer chevrons, word-boundary truncation, new marks per visit, selection mode, end-of-article popup (state, Up next, swipe on, grace, Back to list), one toast at a time, back by title, running headers (title, thread), left borders across pages | `crates/core/tests/inoink_document.rs` (5), `inoink_views.rs` (68), `font_crop.rs` (2), in the container | PASS |
+| Documents and views: rooted resources (incl. symlinks), image hit data, offsets under font/rotation change, defaults, Done/Undo/Mark read, opening does not mark read, failed save, frozen list scope, tags, article swipes, page buttons and footer chevrons, word-boundary truncation, new marks per visit, selection mode, end-of-article popup (state, Up next, swipe on, grace, Back to list), one toast at a time, running headers (title, thread), left borders across pages | `crates/core/tests/inoink_document.rs` (5), `inoink_views.rs` (68), `font_crop.rs` (2), in the container | PASS |
 | Reader tools: image viewer zoom (pinch, buttons, limit), drag to pan, double-tap, per-image memory; Return after a tapped link, a footnote jump, a Contents jump and an Article / comments switch (not after the comments' Skip), hold to dismiss, paging back clears it; heading contents; highlight shading, tint, underline and dotted underline pixels; style and colour saved and reused; on-device export to Markdown and HTML | `crates/core/tests/inoink_reader_tools.rs` (12), in the container | PASS |
-| Comments button: count labels incl. 0 and 999+, toggle in both directions, article icon without count on the comments, layout in portrait/landscape/narrow, star index kept | `crates/core/tests/inoink_views.rs`, `article_bar.rs` unit test, in the container | PASS 2026-11-15 |
+| Comments button: count labels incl. 0 and 999+, toggle in both directions, article icon without count on the comments, layout in portrait/landscape/narrow, star updates | `crates/core/tests/inoink_views.rs`, `article_bar.rs` unit test, in the container | PASS 2026-11-15 |
 | Sleep screens: setting default and TOML round trip, Settings > Sleep screen entries and choice, card counts, last sync (this session and after a restart), battery and pending lines, status card and dark power-off drawn, current page left alone with its label, PNG over the page (opaque, transparent, hidden and broken files skipped), Logo keeps Plato's screens, picture scaling with alpha | `crates/core/tests/sleep_screen.rs` (7), `crates/core/src/view/inoink/sleep.rs` (6), in the container | PASS |
 | Reading fonts: the bundled families match `fonts/reading`, each loads with Regular, Italic, Bold and Bold Italic, families resolve to the right directory, the Aa font menu lists the default, bundled and user fonts (a user copy of a bundled family once), choosing a bundled family changes the layout and the default restores it | `crates/core/tests/reading_fonts.rs` (5), in the container | PASS 2026-11-23 |
 | Aa panel: a slider drag reflows live (one reflow per burst, the next after a 250 ms gap, nothing saved until release, a late tick ignored), text changes keep the page's first word (size, line spacing and margin round trips return to the same page; a page turn starts afresh), the font picker and cards load each family's face, presets (the default text is Default, apply, asterisk, Update, Save as new first with a unique name, delete, pager past four, applying the preset in force changes nothing, changing the default text marks Default), preset matching and names, Settings.toml round trip (older settings get the bundled presets) | `crates/core/tests/inoink_text_panel.rs` (6), `settings/text_preset.rs` unit tests (5), in the container | PASS 2026-11-23 |
@@ -103,10 +103,11 @@ page; `INOINK_NOTICE` shows as a toast over the list. Result: PASS (emulator onl
 
 `scripts/preview-macos.sh` builds the emulator natively on Apple Silicon macOS, with cached
 MuPDF 1.27.0 and Homebrew libraries. It opens a half-size window backed by the full 1264x1680
-Libra Colour framebuffer, with mouse input mapped into device coordinates. It uses offline
-fixtures and keeps mutable data, settings and screenshots under `target/macos-preview/state`;
-`--reset` resets only that state. Native dependencies and incremental Cargo artifacts are
-cached separately under `target/macos-preview`.
+Libra Colour framebuffer, with mouse input mapped into device coordinates. The default live
+profile at gitignored `.dev/simulator` syncs with Inoreader; `--sample` uses offline fixtures and keeps mutable data, settings and
+screenshots under `target/macos-preview/state`. `--sample --reset` resets only that state. Native
+dependencies and incremental Cargo artifacts are cached separately under `target/macos-preview`.
+Historical PASS results below exercised sample mode under the old default, not the live profile.
 
 | Check | Result |
 |---|---|
@@ -118,7 +119,7 @@ cached separately under `target/macos-preview`.
 | Comments icon looks right in the visible reduced window | NOT RUN (human visual check) |
 | Visible window fits; click/hold/drag and B/F navigate; menu Undo works | NOT RUN (human interaction) |
 | Rotation keeps input aligned; S saves a full-resolution screenshot; Escape/window close quits | NOT RUN (human interaction) |
-| Relaunch retains sample changes/settings; `--reset` restores fresh state | NOT RUN (human interaction) |
+| Relaunch retains sample changes/settings; `--sample --reset` restores fresh state | NOT RUN (human interaction) |
 | `--capture`: the tour without a window on fresh sample data (or a copy of the snapshot) with default settings; the preview's state untouched; only that device's earlier capture replaced; failures keep it | PASS 2026-11-23: `tests/preview-macos.sh` (macOS and container Linux); a real capture on macOS arm64 saved 19 PNGs at 1264x1680 |
 | Screen review page in a browser: pins, notes, comparison, rounds | See [screen review](#screen-review) |
 
@@ -129,6 +130,26 @@ hardware fidelity guarantee.
 
 These checks do not establish e-ink refresh timing, ghosting, colour accuracy, physical touch,
 page-button behavior, suspend or other device integration.
+
+### Persistent live development profile
+
+Automated cases use simulated credentials and no real account; manual account cases require
+observation and remain
+separate from Kobo device evidence. None establishes a completed sign-in.
+
+| Check | Result |
+|---|---|
+| Automated: live default and `--live`, setup guidance, simulated sign-in and token persistence without terminal authorization | NOT RUN |
+| Automated: sample reset, snapshot refresh/capture and build-only leave the live profile untouched | NOT RUN |
+| Automated: legacy migration, backup, failure handling, profile isolation and private permissions | NOT RUN |
+| Automated: cross-checkout profile locking, cancellation and child reaping | NOT RUN |
+| Manual: first sign-in through the Accounts setup UI | NOT RUN |
+| Manual: close and reopen without re-entering credentials | NOT RUN |
+| Manual: expired-token refresh persists | NOT RUN |
+| Manual: rebuild and delete build output; sign-in remains | NOT RUN |
+| Manual: open a real public link | NOT RUN |
+| Manual: save and subscribe reach the existing account | NOT RUN |
+| Manual: sign out and reopen; the profile remains signed out | NOT RUN |
 
 ### Real-article snapshot sandbox
 
@@ -245,7 +266,7 @@ that was merged.
 | Top-bar select button enters selection mode with nothing ticked; pressing it again leaves | PASS 2026-11-13 (Libra Colour 4.46.23852, 0.6.0-dev.4.36eee1d) |
 | Archive and bulk Read/Unread/Save/Unsave update silently with rows unobscured; Main menu > Undo last change remains available after paging and returning from a reader, even after waiting beyond six seconds, and restores silently without a timer | NOT RUN |
 | Comments: thread lines continue across pages, two indents at most with ↳ beyond, ⁂ before each thread, reply count and Skip › on the first comment, OP marked, ages, Thread k of n in the top margin | NOT RUN |
-| Article bar: the title is left-aligned and tapping it goes back like the arrow | NOT RUN |
+| Article bar: the title is left-aligned and inert; the footer Back leaves the reader | NOT RUN |
 | MediaTek quick quit: Wi-Fi off at launch and never turned on, Quit says "Quit", the closing screen says Closing InoInk and the Kobo interface returns without a reboot (repeat several times, then use USB and the Wi-Fi in Nickel normally); after turning the Wi-Fi on, the menu says Quit (the Kobo restarts) and the Kobo reboots | NOT RUN |
 | Toasts appear centred just below the top bar, one at a time (a new one replaces the old); no "Full text" or "Saved to Karakeep" confirmations | NOT RUN |
 | New bar: unseen unread headlines show a 4 dp left bar that stays while in the list and is gone after an article, waking or switching lists; it reads clearly without looking heavy | NOT RUN |
@@ -323,6 +344,74 @@ only. No emulator or simulated numbers belong here.
 
 No device run yet. Add each release as `#### <version> (<model>, firmware <firmware>)` with the
 date, the number of runs and the table.
+
+## Navigation footer and reader bars acceptance
+
+These cases cover the current navigation design separately from historical results above. No new
+execution is recorded here; automated cases remain NOT RUN until their tests have run. Device
+usability and rendering cannot be inferred from automated tests or simulator screenshots.
+
+| Automated check | Result |
+|---|---|
+| Article, comments and loaded linked-page readers open with action bars hidden; middle taps show and hide both bars together | NOT RUN |
+| Full-width progress remains visible in both modes; hidden mode has no empty action-row-sized gap; Always neighbor titles remain visible | NOT RUN |
+| Repeated toggles leave page location, total pages and text offset unchanged; visible controls overlay content without activating links beneath them | NOT RUN |
+| Visible Back and paired previous/next article arrows work; disabled neighbors are gray and inert; hidden controls do not navigate | NOT RUN |
+| Reader Back and internal Return remain distinct; rotation and text reflow retain position and footer mode | NOT RUN |
+| Home search and collection Back, root and picker blanks, selection and menu precedence | NOT RUN |
+| Image viewport, zoom and resize; loading, cancellation, error and linked-page history | NOT RUN |
+
+| Manual Kobo check | Result |
+|---|---|
+| Synchronized bars, always-visible progress and stable pagination in article, comments and linked-page readers, in both orientations | NOT RUN |
+| One-handed Back reachability and accidental taps during page turns, in both orientations | NOT RUN |
+| Reader bar overlays, progress and Always titles remain legible; e-ink repaint and ghosting on repeated toggles | NOT RUN |
+| Article, comments and linked-page Back versus internal Return; menus and notifications | NOT RUN |
+| Home root, picker, search, collection and selection controls | NOT RUN |
+| Image viewport, zoom, pan and rotation; e-ink readability and repaint | NOT RUN |
+| Loading Back, retry and nested links returning to their positions | NOT RUN |
+
+## Planned linked-page reading acceptance
+
+These cases describe the approved reader; they are not evidence of implementation or execution.
+Automated extraction and renderer checks are distinct from device compatibility, and manual Kobo
+and live cases remain NOT RUN until observed. Record simulator observations separately.
+
+| Automated check | Result |
+|---|---|
+| Extraction retains headings, lists, captions, images and simple tables; spanned tables retain cell text as rows | NOT RUN |
+| Renderer displays memory-backed images and table text; resource lookups cannot escape to disk or network | NOT RUN |
+| Public-only fetch, redirects, bounds, cancellation and stale-result handling | NOT RUN |
+| Navigation, same-URL retry, Back history, offline gating and link menus | NOT RUN |
+
+| Manual Kobo or live check | Result |
+|---|---|
+| Open nested links and Back to each previous reading position | NOT RUN |
+| Cancel a slow load, retry, and confirm an old completion does not reopen it | NOT RUN |
+| Open a sign-in or JavaScript-heavy page; inspect the persistent error and scan its QR code | NOT RUN |
+| Read a page with images, captions and tables in portrait and landscape | NOT RUN |
+| Save and subscribe from the page menu; verify the distinct outcomes | NOT RUN |
+| Suspend, lose network or enter USB sharing during a load | NOT RUN |
+| Exercise bounded history and low-memory behavior; check e-ink readability and repaint | NOT RUN |
+
+## Planned linked-page save acceptance
+
+The URL-save implementation is in progress. These account and device cases are
+**NOT RUN**; source research and simulated tests do not establish live or hardware behavior.
+Before device acceptance, validate the undocumented OAuth endpoint with one owner-designated
+public test URL and compare Read later and Web pages on the website; if OAuth is refused, stop
+rollout rather than substituting browser-session credentials.
+
+| Check | Result |
+|---|---|
+| Live account: save the designated public test URL using OAuth and compare Read later and Web pages | NOT RUN |
+| Hold a link and save it; confirm it appears in Read later and Web pages without subscribing to a feed | NOT RUN |
+| Open a linked page, save via More, return to Read later and read the downloaded content | NOT RUN |
+| Subscribe from each menu; verify the discovered feed and that no page-save request was made | NOT RUN |
+| Save offline, restart and reconnect; verify one queued request, eventual server item and download | NOT RUN |
+| Save an old article and an already saved page; record actual responses and duplicate behavior | NOT RUN |
+| A server-side refusal appears as an error, not a false saved message | NOT RUN |
+| Existing one-way progress behavior remains unchanged; no Kobo-to-web progress upload | NOT RUN |
 
 ## Known gaps
 

@@ -58,7 +58,7 @@ impl Config {
             tap_sync: (w - 3 * slot - slot / 2, side / 2),
             sync_icon: Rect::new(w - 4 * slot, 0, w - 3 * slot, side),
             tap_bars: (w / 2, h / 2),
-            tap_back: (w * 3 / 10, side / 2),
+            tap_back: (small.min(w / 4), h.saturating_sub(small / 2)),
             ignore: vec![Rect::new(0, 0, w / 3, side)],
         }
     }
@@ -125,14 +125,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn libra_colour_defaults_match_the_list_layout() {
+    fn libra_colour_defaults_match_the_list_and_reader_layout() {
         let c = Config::defaults(1264, 1680, 300);
         // The sync icon is the fourth slot from the right of the 120-pixel top bar (the preview's
         // 01-newsfeed screenshot has it centred at x 928); the first row starts below the tabs.
         assert_eq!(c.tap_sync, (928, 60));
         assert_eq!(c.sync_icon, Rect::new(880, 0, 976, 120));
         assert_eq!(c.tap_article, (505, 324));
-        assert_eq!(c.tap_back, (379, 60));
+        assert_eq!(c.tap_back, (121, 1620));
         assert_eq!(c.ignore, vec![Rect::new(0, 0, 421, 120)]);
     }
 

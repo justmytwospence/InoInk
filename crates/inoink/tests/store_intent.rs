@@ -3,6 +3,45 @@ use inoink::model::*;
 use inoink::store::*;
 use tempfile::tempdir;
 
+#[test]
+fn web_page_queue_and_ack_are_durable_and_account_scoped() {
+    use std::collections::BTreeSet;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let mut a = Store::open(&path, "a").unwrap();
+    let mut b = Store::open(&path, "b").unwrap();
+    let op = a.enqueue_org("save_web_page", r#"{"url":" HTTPS://Example.com/path#one "}"#).unwrap();
+    assert_eq!(op, a.enqueue_org("save_web_page", r#"{"url":"https://example.com/path#two"}"#).unwrap());
+    assert_ne!(op, b.enqueue_org("save_web_page", r#"{"url":"https://example.com/path"}"#).unwrap());
+    assert!(!b.claim_org(op).unwrap());
+    assert!(a.claim_org(op).unwrap());
+    assert!(!a.claim_org(op).unwrap());
+    assert_eq!(op, a.enqueue_org("save_web_page", r#"{"url":"https://example.com/path"}"#).unwrap());
+    a.recover_org().unwrap();
+    assert_eq!(op, a.enqueue_org("save_web_page", r#"{"url":"https://example.com/path"}"#).unwrap());
+    assert!(b.acknowledge_web_page_save(op, id(1)).is_err());
+    a.set_meta("saved_web_pages_contents_cursor", "cursor").unwrap();
+    a.set_meta("progress_refreshed", "10").unwrap();
+    a.set_meta("last_cycle", "10").unwrap();
+    a.set_meta("saved_web_pages_contents_refreshed", "10").unwrap();
+    a.set_web_pages_pending_contents(&BTreeSet::from([id(2)])).unwrap();
+    a.acknowledge_web_page_save(op, id(1)).unwrap();
+    assert!(a.org_ops().unwrap().is_empty());
+    for key in ["progress_refreshed", "last_cycle", "saved_web_pages_contents_refreshed"] {
+        assert_eq!(a.get_meta(key).unwrap().as_deref(), Some("0"));
+    }
+    assert_eq!(a.get_meta("saved_web_pages_contents_cursor").unwrap(), None);
+    drop(a);
+    let mut a = Store::open(&path, "a").unwrap();
+    assert_eq!(a.web_pages_pending_contents().unwrap(), BTreeSet::from([id(1), id(2)]));
+    assert!(b.web_pages_pending_contents().unwrap().is_empty());
+    let op = a.enqueue_org("save_web_page", r#"{"url":"https://example.com/other"}"#).unwrap();
+    a.set_meta("saved_web_pages_pending_contents", "invalid").unwrap();
+    assert!(matches!(a.acknowledge_web_page_save(op, id(3)), Err(Error::Data(_))));
+    assert_eq!(a.org_ops().unwrap().len(), 1);
+    assert!(a.enqueue_org("save_web_page", r#"{"url":"file:///secret"}"#).is_err());
+}
+
 fn rec(id: u64, ts: i64, cats: &[&str]) -> ArticleRecord {
     ArticleRecord {
         id,

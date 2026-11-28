@@ -2181,8 +2181,26 @@ impl Store {
     /// `stream_order` {stream, ordering}, `active_search_create` {...spec}, `active_search_delete` {id}.
     pub fn enqueue_org(&mut self, kind: &str, payload: &str) -> Result<i64> {
         let account = self.account.clone();
-        let v: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidRequest("bad payload".into()))?;
+        let mut v: serde_json::Value = serde_json::from_str(payload).map_err(|_| Error::InvalidRequest("bad payload".into()))?;
+        let normalized_payload;
+        let payload = if kind == "save_web_page" {
+            let url = crate::util::normalize_web_page_url(v["url"].as_str().unwrap_or_default())?;
+            v = serde_json::json!({"url": url});
+            normalized_payload = v.to_string();
+            normalized_payload.as_str()
+        } else {
+            payload
+        };
         let tx = self.conn.transaction()?;
+        if kind == "save_web_page" {
+            let existing: Option<i64> = tx.query_row(
+                "SELECT id FROM org_ops WHERE account=?1 AND kind='save_web_page' AND payload=?2 AND state IN ('pending','in_flight','needs_reconciliation') ORDER BY id LIMIT 1",
+                params![account, payload], |r| r.get(0),
+            ).optional()?;
+            if let Some(id) = existing {
+                return Ok(id);
+            }
+        }
         match kind {
             "subscription_edit" => {
                 let stream = v["stream"].as_str().unwrap_or_default();
@@ -2236,7 +2254,7 @@ impl Store {
                     params![account, v["stream"].as_str().unwrap_or_default(), v["ordering"].as_str().unwrap_or_default()],
                 )?;
             }
-            "quickadd" | "active_search_create" => {}
+            "quickadd" | "active_search_create" | "save_web_page" => {}
             "active_search_delete" => {
                 tx.execute("DELETE FROM tags WHERE account=?1 AND id=?2", params![account, v["id"].as_str().unwrap_or_default()])?;
             }
@@ -2255,26 +2273,69 @@ impl Store {
         })? > 0)
     }
 
-    /// Operations still to be sent, oldest first, marking them in flight.
-    pub fn begin_org(&mut self) -> Result<Vec<OrgOp>> {
-        let account = self.account.clone();
-        let tx = self.conn.transaction()?;
-        let ops: Vec<OrgOp> = {
-            let mut stmt = tx.prepare("SELECT id,kind,payload,state FROM org_ops WHERE account=?1 AND state='pending' ORDER BY id")?;
-            let rows =
-                stmt.query_map(params![account], |r| Ok(OrgOp { id: r.get(0)?, kind: r.get(1)?, payload: r.get(2)?, state: r.get(3)? }))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        for op in &ops {
-            tx.execute("UPDATE org_ops SET state='in_flight' WHERE id=?1", params![op.id])?;
-        }
-        tx.commit()?;
-        Ok(ops)
+    /// Operations still to be sent, oldest first, without claiming them.
+    pub fn pending_org(&self) -> Result<Vec<OrgOp>> {
+        let mut stmt = self.conn.prepare("SELECT id,kind,payload,state FROM org_ops WHERE account=?1 AND state='pending' ORDER BY id")?;
+        let rows =
+            stmt.query_map(params![self.account], |r| Ok(OrgOp { id: r.get(0)?, kind: r.get(1)?, payload: r.get(2)?, state: r.get(3)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Claim only an operation still pending for this account.
+    pub fn claim_org(&mut self, id: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("UPDATE org_ops SET state='in_flight' WHERE id=?1 AND account=?2 AND state='pending'", params![id, self.account])?
+            == 1)
     }
 
     /// Drops a failed (or unwanted) operation; the next refresh restores the server's view.
     pub fn discard_org(&mut self, id: i64) -> Result<()> {
         self.finish_org(id)
+    }
+
+    pub fn web_pages_pending_contents(&self) -> Result<BTreeSet<ArticleId>> {
+        match self.get_meta("saved_web_pages_pending_contents")? {
+            None => Ok(BTreeSet::new()),
+            Some(value) => serde_json::from_str(&value).map_err(|_| Error::Data("invalid saved pages pending contents".into())),
+        }
+    }
+
+    pub fn set_web_pages_pending_contents(&mut self, ids: &BTreeSet<ArticleId>) -> Result<()> {
+        let json = serde_json::to_string(ids).map_err(|_| Error::Data("invalid saved pages pending contents".into()))?;
+        self.set_meta("saved_web_pages_pending_contents", &json)
+    }
+
+    pub fn acknowledge_web_page_save(&mut self, op: i64, article: ArticleId) -> Result<()> {
+        let account = self.account.clone();
+        let tx = self.conn.transaction()?;
+        let pending: Option<String> = tx
+            .query_row("SELECT value FROM meta WHERE key=?1", [format!("{account}:saved_web_pages_pending_contents")], |r| r.get(0))
+            .optional()?;
+        let mut ids: BTreeSet<ArticleId> = match pending {
+            None => BTreeSet::new(),
+            Some(value) => serde_json::from_str(&value).map_err(|_| Error::Data("invalid saved pages pending contents".into()))?,
+        };
+        ids.insert(article);
+        let json = serde_json::to_string(&ids).map_err(|_| Error::Data("invalid saved pages pending contents".into()))?;
+        let deleted = tx.execute("DELETE FROM org_ops WHERE id=?1 AND account=?2 AND kind='save_web_page'", params![op, account])?;
+        if deleted != 1 {
+            return Err(Error::InvalidRequest("save operation not found".into()));
+        }
+        for (key, value) in [
+            ("saved_web_pages_pending_contents", json.as_str()),
+            ("progress_refreshed", "0"),
+            ("last_cycle", "0"),
+            ("saved_web_pages_contents_refreshed", "0"),
+        ] {
+            tx.execute(
+                "INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![format!("{account}:{key}"), value],
+            )?;
+        }
+        tx.execute("DELETE FROM meta WHERE key=?1", [format!("{account}:saved_web_pages_contents_cursor")])?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn finish_org(&mut self, id: i64) -> Result<()> {

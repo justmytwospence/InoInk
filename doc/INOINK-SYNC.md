@@ -69,6 +69,10 @@ is forgotten after a complete listing. An article started on the website and not
 opens at about the same percentage of its text. Having been started counts as seen, never as read.
 Archived articles keep their progress: Inoreader keeps it in the Archive, and it is read from the Archive stream the same way.
 
+The website has a private Xajax progress writer, but no OAuth write contract has been verified;
+InoInk does not call it. See [API research](INOINK-API.md#research-saving-a-url-and-writing-progress).
+This does not provide Kobo-to-web progress sync.
+
 ## Conflicts
 
 Pending local intent wins until acknowledged; after that, anything the server later reports wins.
@@ -112,6 +116,17 @@ recovered after interruption. Starred articles and pinned folders are always kep
 The content is what the feed provides: Inoreader's API exposes no flag saying whether it is an
 excerpt, so InoInk says "Feed content" and offers **Load original page**, a best-effort extraction
 from the public page that cannot recover paywalled or login-only text.
+
+## URL saves
+
+Saving a web page queues an arbitrary linked URL offline for Read
+later, without inventing an article locally. An acknowledged
+save and the subsequent content download are separate: the returned article ID remains pending
+while bounded starred-stream refreshes fetch it, and a failed content GET must not replay the save
+POST. Pending IDs and continuation survive restart. A lost or unexpected save response has an
+unknown outcome: do not blindly retry; check Read later before trying again. The undocumented
+endpoint and its OAuth use have not been tested against the owner's account; see
+[API research](INOINK-API.md#research-saving-a-url-and-writing-progress).
 
 ## Shares
 

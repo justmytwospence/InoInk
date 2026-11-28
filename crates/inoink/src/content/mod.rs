@@ -5,6 +5,7 @@ pub mod discussion;
 pub mod extract;
 pub mod images;
 pub mod math;
+mod reading_html;
 pub mod sanitize;
 pub mod stub;
 pub mod svg;
@@ -134,7 +135,7 @@ pub struct PreparedArticle {
     pub html: String,
     /// Plain text for indexing.
     pub text: String,
-    /// Every image referenced, in document order, deduplicated.
+    /// Referenced assets in document order, deduplicated and capped for linked pages.
     pub assets: Vec<AssetRef>,
     /// Number of images shown as placeholders because they are not downloaded.
     pub placeholders: usize,

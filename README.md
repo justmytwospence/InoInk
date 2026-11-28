@@ -71,8 +71,16 @@ public API and does not try to match the Inoreader website feature for feature; 
   margin takes you back.
 - Images: tap one to enlarge it, then pinch or use the buttons to zoom, drag to pan and double-tap
   to switch between fit and enlarged; each image keeps its zoom while InoInk runs.
-- Links: tap a link for a reading view of the page; hold it for Open in reading view, Show QR code
-  (to open it on your phone), Send to Karakeep or Follow in Inoreader.
+- Linked-page reader (in development): tap a link for one lightweight reading view, with a
+  cancellable loading screen. Back returns to the previous page at its position; failures offer
+  Retry or a QR code for another device. Hold a link for Open, QR, Karakeep, Save page to Read
+  later or Subscribe to feed; the page's More menu also offers these actions except Open.
+  Public HTTPS pages only: no JavaScript, cookies or website sign-in. Headings, lists, captions,
+  simple tables and bounded raster images are retained where possible; spanned tables become text
+  rows, and unavailable images (including SVGs) fall back to text. Pages are temporary until
+  explicitly saved and do not update article progress. Back history retains at most four web
+  pages and 32 MiB of source HTML and assets; older web pages may be skipped. Offline sample and snapshot previews do not
+  fetch links. See [setup](doc/INOINK-SETUP.md#linked-pages-and-feeds).
 - Offline first: text and colour images are cached; every change is saved on the Kobo first and
   sent to Inoreader when the network is available.
 - Light on your Inoreader API budget: a sync with nothing new costs one request, and Settings >
@@ -224,8 +232,8 @@ More detail, including security notes and everyday use: [doc/INOINK-SETUP.md](do
   afterwards. After 3 failed syncs in a row it waits for a wake or your tap. Tap the sync icon to sync now; it shows a dot
   and turns while a sync runs. the main menu shows when the last sync was ("Synced 5 min ago"), and Settings > Inoreader
   API budget today's requests.
-- **Article:** tap the middle of the page for the bar (the arrow and the title go back; Aa, Star, Archive, More) and the progress
-  line; tap the left or right third to turn pages. More: Mark read, Tags, Send to
+- **Article:** tap the middle of the page to show the action bars (Aa, Star, Archive, More above; Back at the bottom left).
+  Tap the left or right third to turn pages. More: Mark read, Tags, Send to
   Karakeep, Show QR code, Export highlights, Contents (articles with headings), Details, Load original page (the article
   switches to it when it arrives). Tap an image to enlarge it. After a jump, Return in the top margin goes back; hold it to stay.
 - **Light:** the bulb icon opens a panel for brightness and warmth; sliding along the left edge
@@ -292,12 +300,15 @@ needed. The native window shows the UI at half size (632x840), using coverage av
 fine rules when reduced. Layout and saved screenshots retain the Libra Colour's full 1264x1680
 device-resolution pixels.
 
-By default the preview uses offline sample articles, not your Inoreader account. Changes and
-settings persist in `target/macos-preview/state`; build caches stay separately under
-`target/macos-preview`.
+The preview defaults to a live development profile at `.dev/simulator` in this checkout (gitignored;
+an absolute `INOINK_DEV_DIR` can select a profile outside Git checkouts). Changes sync to your real Inoreader account. On first
+use, open **Settings > Accounts > Set up from a phone...** and open the setup address in a browser
+on this Mac or another device. Later launches reuse the profile; deleting build output does not
+sign it out. Live sign-in has not yet been verified.
 
 ```sh
-scripts/preview-macos.sh --reset       # reset only sample data, settings and screenshots
+scripts/preview-macos.sh --sample      # offline sample articles
+scripts/preview-macos.sh --sample --reset  # reset only sample data, settings and screenshots
 scripts/preview-macos.sh --scale 0.4   # use a smaller window
 scripts/preview-macos.sh --build-only  # prepare/build without opening a window
 scripts/preview-macos.sh --inoreader   # use a sandbox snapshot of your real articles
@@ -305,6 +316,10 @@ scripts/preview-macos.sh --inoreader --refresh  # replace local experiments with
 scripts/preview-macos.sh --live        # your real account, syncing (changes reach Inoreader)
 scripts/preview-macos.sh --capture     # the scripted tour without a window, for screen review
 ```
+
+`--live` is an alias for the default. Sample changes and settings persist under
+`target/macos-preview/state`. A bare `--capture` uses an offline sample tour, and `--build-only`
+does not initialize the live profile.
 
 The Inoreader mode asks for a **dedicated read-only authorization** on first use; a separate
 read-only application is recommended. It downloads up to 100 recent unread and 100 saved
@@ -320,7 +335,7 @@ them with a new snapshot. Credentials are stored separately under
 [setup](doc/INOINK-SETUP.md#real-article-desktop-sandbox) for authorization and security details.
 
 Click, hold and drag to tap, long-press and swipe. **B/F** simulate page buttons, **[ / ]** rotate,
-**S** saves a full-resolution PNG in the selected preview's `state/screenshots`, and **Escape** or
+**S** saves a full-resolution PNG in the selected profile's `screenshots` directory, and **Escape** or
 closing the window quits. Relaunch after editing code to try the new build. The preview does not
 simulate e-ink ghosting, refresh timing or physical hardware; device acceptance before merging
 still applies. Only one preview/build runs at a time. After a forced kill, a stale lock is left

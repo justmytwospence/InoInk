@@ -119,6 +119,13 @@ impl ApiClient {
         })
     }
 
+    /// Reload credentials persisted by a previous worker.
+    pub fn reload_tokens(&self) -> Result<()> {
+        let mut tokens = self.inner.tokens.lock().unwrap();
+        *tokens = self.inner.store.load()?;
+        Ok(())
+    }
+
     /// A handle sharing tokens and quota but using `prio` for its requests.
     pub fn with_priority(&self, prio: Priority) -> ApiClient {
         ApiClient { inner: self.inner.clone(), prio }
@@ -176,6 +183,18 @@ impl ApiClient {
     }
 
     fn call(&self, zone: Zone, method: Method, path: &str, body: Option<Body>) -> Result<HttpResponse> {
+        self.call_tracking_dispatch(zone, method, path, body, &mut false, &mut |_| Ok(()))
+    }
+
+    fn call_tracking_dispatch(
+        &self,
+        zone: Zone,
+        method: Method,
+        path: &str,
+        body: Option<Body>,
+        dispatched: &mut bool,
+        dispatch: &mut dyn FnMut(bool) -> Result<()>,
+    ) -> Result<HttpResponse> {
         let now = self.inner.clock.now();
         {
             let mut q = self.inner.quota.lock().unwrap();
@@ -188,6 +207,8 @@ impl ApiClient {
         loop {
             let access = self.access_token(false)?;
             let req = HttpRequest { method, url: self.url(path), headers: self.base_headers(&access), body: body.clone() };
+            dispatch(true)?;
+            *dispatched = true;
             self.inner.quota.lock().unwrap().note_sent(zone);
             self.inner.sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let resp = match self.inner.transport.send(&req) {
@@ -196,7 +217,11 @@ impl ApiClient {
                 Err(e) => return Err(e),
             };
             let now = self.inner.clock.now();
-            if resp.body.len() > MAX_BODY {
+            if resp.status == 401 {
+                dispatch(false)?;
+                *dispatched = false;
+            }
+            if resp.status != 401 && resp.body.len() > MAX_BODY {
                 return Err(Error::Data("response too large".into()));
             }
             {
@@ -207,6 +232,12 @@ impl ApiClient {
                 200..=299 => return Ok(resp),
                 401 if !refreshed => {
                     refreshed = true;
+                    // Do not reuse a rejected token if the forced refresh fails.
+                    if let Some(tokens) = self.inner.tokens.lock().unwrap().as_mut() {
+                        if tokens.access_token == access {
+                            tokens.expires_at = 0;
+                        }
+                    }
                     self.access_token(true)?;
                     continue;
                 }
@@ -219,6 +250,7 @@ impl ApiClient {
                     let until = q.paused_until().unwrap_or(now);
                     return Err(Error::QuotaPaused { reset_after_secs: (until - now).max(1) as u64 });
                 }
+                402 => return Err(Error::PermissionDenied("This action requires a different Inoreader plan".into())),
                 403 => return Err(Error::PermissionDenied("not permitted or not implemented".into())),
                 400 | 404 | 405 | 422 => return Err(Error::InvalidRequest(format!("request rejected ({})", resp.status))),
                 s if s >= 500 => return Err(Error::Retryable(format!("server error {s}"))),
@@ -234,6 +266,37 @@ impl ApiClient {
 
     fn post_form(&self, zone: Zone, path: &str, form: Vec<(String, String)>) -> Result<HttpResponse> {
         self.call(zone, Method::Post, path, Some(Body::Form(form)))
+    }
+
+    pub fn save_web_page(&self, url: &str) -> Result<ArticleId> {
+        self.save_web_page_with_dispatch(url, |_| Ok(()))
+    }
+
+    /// Notify the caller immediately around each save dispatch and definite 401.
+    pub fn save_web_page_with_dispatch(&self, url: &str, mut dispatch: impl FnMut(bool) -> Result<()>) -> Result<ArticleId> {
+        let url = crate::util::normalize_web_page_url(url)?;
+        let mut q = form_urlencoded::Serializer::new(String::new());
+        q.append_pair("url", &url).append_pair("return_url", "1").append_pair("star", "1");
+        let path = format!("/save-web-page?{}", q.finish());
+        let mut dispatched = false;
+        let mut callback_failed = false;
+        let result =
+            self.call_tracking_dispatch(Zone::Two, Method::Post, &path, Some(Body::Json("{}".into())), &mut dispatched, &mut |state| {
+                let result = dispatch(state);
+                callback_failed = result.is_err();
+                result
+            });
+        let resp = result.map_err(|e| match e {
+            e if callback_failed => e,
+            Error::Offline | Error::NeedsAuthorization | Error::QuotaPaused { .. } if !dispatched => e,
+            _ if !dispatched => Error::Retryable("Could not refresh authorization. Try again later.".into()),
+            Error::Retryable(_) | Error::Data(_) if dispatched => {
+                Error::UnknownOutcome("The page may have been saved. Check Read later before trying again.".into())
+            }
+            Error::UnknownOutcome(_) => Error::UnknownOutcome("The page may have been saved. Check Read later before trying again.".into()),
+            other => other,
+        })?;
+        parse_saved_web_page_response(&resp.body)
     }
 
     // ---- reads (zone 1) -------------------------------------------------------------------
@@ -521,7 +584,11 @@ impl Transport for UreqTransport {
         };
         let status = resp.status().as_u16();
         let headers = resp.headers().iter().map(|(k, v)| (k.as_str().to_ascii_lowercase(), v.to_str().unwrap_or("").to_string())).collect();
-        let body = resp.body_mut().with_config().limit(MAX_BODY as u64 + 1).read_to_vec().map_err(|e| map_ureq(e, true))?;
+        let body = if status == 401 {
+            Vec::new()
+        } else {
+            resp.body_mut().with_config().limit(MAX_BODY as u64 + 1).read_to_vec().map_err(|e| map_ureq(e, true))?
+        };
         Ok(HttpResponse { status, headers, body })
     }
 }

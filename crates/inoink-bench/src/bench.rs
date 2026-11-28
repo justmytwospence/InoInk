@@ -380,7 +380,7 @@ impl Bench<'_> {
                 self.page_turns()?;
                 self.memory("memory.article")?;
             }
-            // The bars first (a tap in the middle), then the title, which goes back.
+            // Show the bars with a tap in the middle, then tap Back in the footer.
             let p = self.cfg.tap_bars;
             match self.tap(p)? {
                 None => return stop(format!("tapping the middle of the article at {},{} did not show its bars: check tap_bars", p.0, p.1)),
@@ -394,10 +394,10 @@ impl Bench<'_> {
             }
             let p = self.cfg.tap_back;
             match self.tap(p)? {
-                None => return stop(format!("tapping the title at {},{} did not go back: check tap_back", p.0, p.1)),
+                None => return stop(format!("tapping Back at {},{} did not go back: check tap_back", p.0, p.1)),
                 Some(t) if t.change.fraction < 0.5 => {
                     return stop(format!(
-                        "tapping the title at {},{} changed only {:.0}% of the screen: check tap_back",
+                        "tapping Back at {},{} changed only {:.0}% of the screen: check tap_back",
                         p.0,
                         p.1,
                         t.change.fraction * 100.0
@@ -563,7 +563,7 @@ mod tests {
                     w.after(300, "article", Some(0));
                 }
                 ("article", 632, 840) => w.after(100, "bars", None),
-                ("bars", 379, 60) => {
+                ("bars", 121, 1620) => {
                     w.target = 0;
                     w.after(250, "list", Some(0));
                 }

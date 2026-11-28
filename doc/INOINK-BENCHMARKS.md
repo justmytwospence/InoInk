@@ -48,7 +48,7 @@ Docker, `install` uses CI's build of HEAD, which must be pushed).
    | `article.open` | Taps the first row, 5 times | First change and settled |
    | `page.turn` | In the first article: the page buttons, forward and back, 10 presses | First change and settled, per press |
    | `memory.article` | | Memory after the page turns |
-   | `article.back` | Taps the middle (shows the bars), then the title, which goes back | First change and settled for the title tap: back to the list |
+   | `article.back` | Taps the middle (shows the bars), then Back at the bottom left | First change and settled for the Back tap: back to the list |
    | `memory.end` | | Memory at the end |
 
    A run takes a few minutes. It leaves InoInk on the list; quit it as usual. A scenario that

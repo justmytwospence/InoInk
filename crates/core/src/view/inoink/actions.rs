@@ -97,9 +97,12 @@ pub enum InoInkEntry {
     QueueArticle(crate::geom::CycleDir),
     /// Open a linked page in a reading view.
     OpenLink(String),
+    RetryWebPage,
     ShowQr(String),
     /// Follow a site or feed address in Inoreader.
     SubscribeUrl(String),
+    /// Save the linked page to Read later.
+    SaveWebPage(String),
     /// Show the open article's address as a QR code.
     QrArticle,
     /// The open article's headings, to jump to one.
@@ -431,6 +434,73 @@ pub fn share_url(context: &mut Context, url: &str, title: &str) -> Result<String
     store.enqueue_share(inoink::share::KARAKEEP, url, title).map_err(|_| SAVE_FAILED.to_string())?;
     context.inoink.changed();
     Ok("Sending to Karakeep".into())
+}
+
+/// A URL safe to display or hand off explicitly, not a promise that it is safe to fetch.
+pub(crate) fn handoff_url(url: &str) -> Option<String> {
+    inoink::util::normalize_web_page_url(url).ok()
+}
+
+pub(crate) fn link_host(url: &str) -> String {
+    handoff_url(url)
+        .and_then(|u| u.split('/').nth(2).map(str::to_owned))
+        .unwrap_or_else(|| "Linked page".into())
+}
+
+/// Entries shared by a held link and an opened page's More menu.
+pub fn link_menu_entries(url: &str, offer_open: bool) -> Vec<crate::view::EntryKind> {
+    use crate::view::{EntryId, EntryKind};
+    let entry = |i| EntryId::InoInk(i);
+    let mut entries = vec![EntryKind::Message(link_host(url), None)];
+    if offer_open {
+        entries.push(EntryKind::Command("Open in reading view".into(), entry(InoInkEntry::OpenLink(url.into()))));
+    }
+    if handoff_url(url).is_some() {
+        entries.extend([
+            EntryKind::Command("Show QR code".into(), entry(InoInkEntry::ShowQr(url.into()))),
+            EntryKind::Command("Send to Karakeep".into(), entry(InoInkEntry::ShareLink(url.into(), String::new()))),
+            EntryKind::Command("Save page to Read later".into(), entry(InoInkEntry::SaveWebPage(url.into()))),
+            EntryKind::Command("Subscribe to feed".into(), entry(InoInkEntry::SubscribeUrl(url.into()))),
+        ]);
+    }
+    entries
+}
+
+/// Dispatch the queued actions shared by both link menus and the loading/error view.
+pub(crate) fn apply_link_action(context: &mut Context, entry: &InoInkEntry) -> Option<String> {
+    let result = match entry {
+        InoInkEntry::ShareLink(url, title) => return Some(match share_url(context, url, title) { Ok(m) | Err(m) => m }),
+        InoInkEntry::SaveWebPage(_) => super::manage::apply(context, entry, None),
+        InoInkEntry::SubscribeUrl(url) => super::manage::apply(context, &InoInkEntry::Subscribe, Some(url)),
+        _ => return None,
+    };
+    match result {
+        Ok(message) => message,
+        Err(message) => Some(message),
+    }
+}
+
+/// The first save refusal or uncertain outcome; successful saves stay silent.
+pub fn web_page_message(rep: &inoink::sync::CycleReport) -> Option<String> {
+    rep.web_page_errors.first().cloned()
+}
+
+/// Report share and save outcomes in order so one notice does not hide the other.
+pub fn notify_cycle_results(view: &mut dyn crate::view::View, rep: &inoink::sync::CycleReport, hub: &crate::view::Hub, rq: &mut crate::view::RenderQueue, context: &mut Context) {
+    use crate::view::notification::show_notification;
+    match (share_message(rep), web_page_message(rep)) {
+        (Some(first), Some(second)) => {
+            show_notification(view, first, hub, rq, context);
+            // Notifications replace each other and close after four seconds.
+            let hub = hub.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                hub.send(crate::view::Event::Notify(second)).ok();
+            });
+        }
+        (Some(message), None) | (None, Some(message)) => show_notification(view, message, hub, rq, context),
+        (None, None) => (),
+    }
 }
 
 /// What a sync pass reports about shares: the first refusal, else that the links were sent. It

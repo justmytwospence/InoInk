@@ -59,16 +59,22 @@ pub enum GestureEvent {
         axis: Axis,
         center: Point,
         factor: f32,
+        /// The two touch origins, absent for synthetic zoom commands.
+        starts: Option<[Point; 2]>,
     },
     Spread {
         axis: Axis,
         center: Point,
         factor: f32,
+        /// The two touch origins, absent for synthetic zoom commands.
+        starts: Option<[Point; 2]>,
     },
     Rotate {
         center: Point,
         quarter_turns: i8,
         angle: f32,
+        /// The two touch origins, absent for synthetic rotation commands.
+        starts: Option<[Point; 2]>,
     },
     Cross(Point),
     Diamond(Point),
@@ -219,12 +225,14 @@ pub fn parse_gesture_events(rx: &Receiver<DeviceEvent>, ty: &Sender<Event>) {
                                         axis: d1.axis(),
                                         center,
                                         factor,
+                                        starts: Some([s1, s2]),
                                     })).ok();
                                 } else {
                                     ty.send(Event::Gesture(GestureEvent::Spread {
                                         axis: d1.axis(),
                                         center,
                                         factor,
+                                        starts: Some([s1, s2]),
                                     })).ok();
                                 }
                             },
@@ -239,12 +247,14 @@ pub fn parse_gesture_events(rx: &Receiver<DeviceEvent>, ty: &Sender<Event>) {
                                         axis: Axis::Diagonal,
                                         center,
                                         factor,
+                                        starts: Some([s1, s2]),
                                     })).ok();
                                 } else {
                                     ty.send(Event::Gesture(GestureEvent::Spread {
                                         axis: Axis::Diagonal,
                                         center,
                                         factor,
+                                        starts: Some([s1, s2]),
                                     })).ok();
                                 }
                             },
@@ -283,6 +293,7 @@ pub fn parse_gesture_events(rx: &Receiver<DeviceEvent>, ty: &Sender<Event>) {
                                     angle,
                                     quarter_turns,
                                     center: c,
+                                    starts: Some([c, s]),
                                 })).ok();
                             },
                             _ => (),
@@ -372,6 +383,76 @@ fn interpret_segment(sp: &[Point], tap_jitter: f32) -> GestureEvent {
                     end: b,
                     dir: ab.diag_dir(),
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_rotation_retains_origins() {
+        let (device_tx, device_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        let center = Point::new(400, 400);
+        let start = Point::new(800, 400);
+        let end = Point::new(800, 800);
+        for (time, id, status, position) in [
+            (0.0, 1, FingerStatus::Down, center),
+            (0.1, 2, FingerStatus::Down, start),
+            (0.2, 2, FingerStatus::Motion, end),
+            (0.3, 1, FingerStatus::Up, center),
+            (0.4, 2, FingerStatus::Up, end),
+        ] {
+            device_tx.send(DeviceEvent::Finger { time, id, status, position }).unwrap();
+        }
+        drop(device_tx);
+        parse_gesture_events(&device_rx, &event_tx);
+        assert!(event_rx.try_iter().any(|event| matches!(event,
+            Event::Gesture(GestureEvent::Rotate { center: c, starts: Some(points), .. })
+                if c == center && points == [center, start])));
+    }
+
+    #[test]
+    fn native_pinch_and_spread_retain_both_starts() {
+        let first = Point::new(400, 400);
+        for (second, toward, expected_axis) in [
+            (Point::new(1200, 400), Point::new(200, 0), Axis::Horizontal),
+            (Point::new(1200, 1200), Point::new(200, 200), Axis::Diagonal),
+        ] {
+            for pinch in [true, false] {
+                let (device_tx, device_rx) = mpsc::channel();
+                let (event_tx, event_rx) = mpsc::channel();
+                let delta = if pinch { toward } else { Point::default() - toward };
+                for (time, id, status, position) in [
+                    (0.0, 1, FingerStatus::Down, first),
+                    (0.1, 2, FingerStatus::Down, second),
+                    (0.2, 1, FingerStatus::Motion, first + delta / 2),
+                    (0.3, 2, FingerStatus::Motion, second - delta / 2),
+                    (0.4, 1, FingerStatus::Up, first + delta),
+                    (0.5, 2, FingerStatus::Up, second - delta),
+                ] {
+                    device_tx.send(DeviceEvent::Finger { time, id, status, position }).unwrap();
+                }
+                drop(device_tx);
+                parse_gesture_events(&device_rx, &event_tx);
+
+                let mut recognized = event_rx.try_iter().filter_map(|evt| {
+                    if let Event::Gesture(gesture) = evt { Some(gesture) } else { None }
+                });
+                let (axis, center, factor, starts) = match (pinch, recognized.next()) {
+                    (true, Some(GestureEvent::Pinch { axis, center, factor, starts })) |
+                    (false, Some(GestureEvent::Spread { axis, center, factor, starts })) => (axis, center, factor, starts),
+                    (_, other) => panic!("unexpected gesture: {other:?}"),
+                };
+                assert_eq!(starts, Some([second, first]));
+                assert_eq!(axis, expected_axis);
+                assert_eq!(center, (first + second) / 2);
+                let expected_factor = if pinch { 0.5 } else { 1.5 };
+                assert!((factor - expected_factor).abs() < 1e-6);
+                assert!(recognized.next().is_none());
             }
         }
     }

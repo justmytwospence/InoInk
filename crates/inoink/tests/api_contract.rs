@@ -6,6 +6,150 @@ use inoink::error::Error;
 use inoink::model::*;
 use serde_json::json;
 
+#[test]
+fn save_web_page_contract_and_response_validation() {
+    let h = harness();
+    h.mock.push(Ok(resp(200, " /article/FFFFFFFFFFFFFFFF\n")));
+    assert_eq!(h.client.save_web_page(" https://Example.com/a?q=x%26y#frag ").unwrap(), ArticleId(u64::MAX));
+    let req = h.mock.last();
+    assert_eq!(req.method, Method::Post);
+    assert_eq!(url::Url::parse(&req.url).unwrap().path(), "/reader/api/0/save-web-page");
+    assert_eq!(q1(&req.url, "url").as_deref(), Some("https://example.com/a?q=x%26y"));
+    assert_eq!(q1(&req.url, "return_url").as_deref(), Some("1"));
+    assert_eq!(q1(&req.url, "star").as_deref(), Some("1"));
+    assert_eq!(req.body, Some(Body::Json("{}".into())));
+    assert!(req.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer acc"));
+    for body in
+        ["", "/article/0", "/article/123456789abcdef01", "/article/ab/c", "/article/ab?x", "https://example.com/article/1", "{}", "<html>"]
+    {
+        assert!(matches!(parse_saved_web_page_response(body.as_bytes()), Err(Error::UnknownOutcome(_))), "{body}");
+    }
+    assert_eq!(parse_saved_web_page_response(b"/article/10").unwrap(), ArticleId(16));
+    assert!(matches!(parse_saved_web_page_response(&[255]), Err(Error::UnknownOutcome(_))));
+    assert!(matches!(h.client.save_web_page("https://u:p@example.com/"), Err(Error::InvalidRequest(_))));
+    assert_eq!(h.mock.count(), 1);
+}
+
+#[test]
+fn save_web_page_errors_and_refresh() {
+    let h = harness();
+    h.mock.push(Ok(resp(401, "")));
+    h.mock.push_json(json!({"access_token":"new", "refresh_token":"newref", "expires_in":3600}));
+    h.mock.push(Ok(resp(200, "/article/1")));
+    assert_eq!(h.client.save_web_page("https://example.com").unwrap(), ArticleId(1));
+    assert!(h.mock.last().headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer new"));
+    for (status, expected) in [(402, "permission"), (403, "permission"), (400, "invalid"), (500, "unknown")] {
+        h.mock.push(Ok(resp(status, "private body")));
+        let err = h.client.save_web_page("https://example.com").unwrap_err();
+        assert!(match expected {
+            "permission" => matches!(err, Error::PermissionDenied(_)),
+            "invalid" => matches!(err, Error::InvalidRequest(_)),
+            _ => matches!(err, Error::UnknownOutcome(_)),
+        });
+    }
+    h.mock.push(Err(Error::Offline));
+    assert!(matches!(h.client.save_web_page("https://example.com"), Err(Error::Offline)));
+    h.mock.push(Err(Error::Retryable("private".into())));
+    assert!(matches!(h.client.save_web_page("https://example.com"), Err(Error::UnknownOutcome(_))));
+    h.mock.push(Ok(resp(429, "")));
+    assert!(matches!(h.client.save_web_page("https://example.com"), Err(Error::QuotaPaused { .. })));
+}
+
+#[test]
+fn save_refresh_failures_are_retryable_without_uncertain_save() {
+    for after_401 in [false, true] {
+        for failure in
+            [Err(Error::UnknownOutcome("private".into())), Ok(resp(503, "private")), Ok(resp(200, "{}")), Ok(resp(403, "private"))]
+        {
+            let h = harness();
+            if after_401 {
+                h.mock.push(Ok(resp(401, "")));
+            } else {
+                h.clock.advance(3600);
+            }
+            h.mock.push(failure);
+            let err = h.client.save_web_page("https://example.com").unwrap_err();
+            assert!(matches!(err, Error::Retryable(ref message) if !message.contains("private")), "{err:?}");
+            let first_count = h.mock.count();
+            assert_eq!(first_count, if after_401 { 2 } else { 1 });
+            h.mock.push_json(json!({"access_token":"new", "refresh_token":"newref", "expires_in":3600}));
+            h.mock.push(Ok(resp(200, "/article/1")));
+            assert_eq!(h.client.save_web_page("https://example.com").unwrap(), ArticleId(1));
+            let requests = h.mock.all();
+            assert!(requests[first_count].url.ends_with("/oauth2/token"));
+            assert!(requests[first_count + 1].url.contains("/save-web-page?"));
+        }
+    }
+}
+
+#[test]
+fn expanded_web_page_url_is_rejected_before_enqueue_or_post() {
+    let url = format!("https://example.com/{}", "é".repeat(2000));
+    assert!(url.len() < 8192);
+    let h = harness();
+    let mut store = inoink::store::Store::open_in_memory("acct").unwrap();
+    assert!(matches!(store.enqueue_org("save_web_page", &json!({"url": url}).to_string()), Err(Error::InvalidRequest(_))));
+    assert!(store.pending_org().unwrap().is_empty());
+    assert!(matches!(h.client.save_web_page(&url), Err(Error::InvalidRequest(_))));
+    assert_eq!(h.mock.count(), 0);
+}
+
+#[test]
+fn oversized_401_resets_dispatch_before_refresh() {
+    let h = harness();
+    h.mock.push(Ok(HttpResponse { status: 401, body: vec![0; MAX_BODY + 1], headers: vec![] }));
+    h.mock.push_json(json!({"access_token":"new", "refresh_token":"newref", "expires_in":3600}));
+    h.mock.push(Ok(resp(200, "/article/1")));
+    let mut events = Vec::new();
+    assert_eq!(
+        h.client
+            .save_web_page_with_dispatch("https://example.com", |state| {
+                events.push(state);
+                Ok(())
+            })
+            .unwrap(),
+        ArticleId(1)
+    );
+    assert_eq!(events, [true, false, true]);
+}
+
+#[test]
+fn dispatch_callback_failure_is_not_reclassified_or_sent() {
+    let h = harness();
+    let error = h.client.save_web_page_with_dispatch("https://example.com", |_| Err(Error::Data("callback".into()))).unwrap_err();
+    assert!(matches!(error, Error::Data(ref message) if message == "callback"));
+    assert_eq!(h.mock.count(), 0);
+}
+
+#[test]
+fn truncated_401_body_does_not_prevent_refresh_and_save() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for reply in [
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nx",
+            "HTTP/1.1 200 OK\r\nContent-Length: 65\r\nConnection: close\r\n\r\n{\"access_token\":\"new\",\"refresh_token\":\"newref\",\"expires_in\":3600}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n/article/1",
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0; 8192];
+            let _ = stream.read(&mut buf).unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    let clock = FixedClock::new(1_000_000);
+    let tokens = std::sync::Arc::new(MemTokens::default());
+    *tokens.tokens.lock().unwrap() = Some(common::tokens(1_003_600));
+    let mut cfg = AppConfig::new("cid", "secret", "http://localhost/cb");
+    cfg.base_url = format!("http://{address}");
+    cfg.token_url = format!("http://{address}/token");
+    let client = ApiClient::new(cfg, std::sync::Arc::new(UreqTransport::new()), clock, tokens).unwrap();
+    assert_eq!(client.save_web_page("https://example.com").unwrap(), ArticleId(1));
+    server.join().unwrap();
+}
+
 fn item_json(id: &str, extra: serde_json::Value) -> serde_json::Value {
     let mut v = json!({
         "crawlTimeMsec": "1618211779000",

@@ -1,10 +1,9 @@
 //! Application-owned InoInk state: the UI's database connection, the background sync handle
-//! and what the status line shows. The UI only ever reads and writes the local database;
-//! the network lives entirely on the sync worker.
+//! and what the status line shows. Network work runs on the sync and public-page workers.
 
 use crate::settings::InoInkSettings;
 use serde::{Deserialize, Serialize};
-use crate::view::Event;
+use crate::view::{Event, Hub};
 use inoink::api::{ApiClient, SystemClock, UreqTransport};
 use inoink::cache::{Cache, CacheConfig};
 use inoink::content::images::UreqFetcher;
@@ -14,6 +13,8 @@ use inoink::model::*;
 use inoink::runtime::{self, Handle, Lifecycle, SyncStatus, Update};
 use inoink::store::Store;
 use inoink::sync::{SyncConfig, SyncEngine};
+use inoink::web::{PageLoader, PageOptions};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
@@ -131,7 +132,8 @@ pub struct InoInk {
     /// Neighbours already queued for download this session.
     pub prefetched: std::collections::HashSet<ArticleId>,
     /// A linked page being fetched for the reading view.
-    pub opening_page: Option<String>,
+    pub page_loader: Option<PageLoader>,
+    page_generation: Cell<u64>,
     /// The next article opened starts on its last page (paging back from the first page of the following one).
     pub open_at_end: bool,
     /// The next article opened starts on its first page (its text was just replaced).
@@ -147,6 +149,7 @@ pub struct InoInk {
     /// The document an article was just switched from (article or comments): the one opened
     /// next shows Return to it.
     pub doc_return: Option<(ArticleId, crate::view::inoink::actions::DocKind)>,
+    retiring: Option<Handle>,
     hub: Sender<Event>,
     /// Whether this run syncs at all (false for the emulator's offline fixtures).
     pub sync_enabled: bool,
@@ -212,7 +215,8 @@ impl InoInk {
             opening: None,
             opening_at: None,
             prefetched: std::collections::HashSet::new(),
-            opening_page: None,
+            page_loader: None,
+            page_generation: Cell::new(0),
             open_at_end: false,
             open_at_start: false,
             share,
@@ -221,6 +225,7 @@ impl InoInk {
             provision_error,
             image_zoom: std::collections::HashMap::new(),
             doc_return: None,
+            retiring: None,
             hub: hub.clone(),
             sync_enabled: online,
             setup: None,
@@ -229,14 +234,14 @@ impl InoInk {
         };
         me.load_ui_state();
         if let (true, Some(creds)) = (online, creds) {
-            me.start_sync(creds.app_config(), &db, hub, network_up)?;
+            me.start_sync(creds.app_config(), &db, hub, network_up, &mut None)?;
         } else if online {
             me.status = SyncStatus::NeedsSignIn;
         }
         Ok(me)
     }
 
-    fn start_sync(&mut self, cfg: inoink::api::AppConfig, db: &Path, hub: Sender<Event>, network_up: bool) -> Result<(), String> {
+    fn start_sync(&mut self, cfg: inoink::api::AppConfig, db: &Path, hub: Sender<Event>, network_up: bool, previous: &mut Option<Handle>) -> Result<(), String> {
         let transport = Arc::new(UreqTransport::new());
         let clock = Arc::new(SystemClock);
         let api = ApiClient::new(cfg.clone(), transport, clock.clone(), Arc::new(FileCredentials::for_account(&self.data_dir, &self.account))).map_err(|e| e.to_string())?;
@@ -254,7 +259,6 @@ impl InoInk {
         let db2 = db.to_path_buf();
         let reopen_account = account.clone();
         let opts = runtime::Options { wifi: self.settings.wifi_policy, online: network_up, ..Default::default() };
-        let handle = runtime::start_with(engine, &account, Box::new(move || Store::open(&db2, &reopen_account)), utx, opts);
         std::thread::Builder::new()
             .name("inoink-updates".into())
             .spawn(move || {
@@ -265,6 +269,7 @@ impl InoInk {
                 }
             })
             .map_err(|e| e.to_string())?;
+        let handle = runtime::start_with_predecessor(engine, &account, Box::new(move || Store::open(&db2, &reopen_account)), utx, opts, previous.take());
         self.handle = Some(handle);
         Ok(())
     }
@@ -273,11 +278,13 @@ impl InoInk {
     /// old sync worker stops, the other account's data opens when the account differs, and a
     /// new worker starts when there is a sign-in.
     pub fn reload_accounts(&mut self, network_up: bool) -> Result<(), String> {
+        self.cancel_pages();
         if self.sandbox {
             return Ok(());
         }
-        if let Some(h) = self.handle.take() {
-            std::thread::spawn(move || h.shutdown());
+        let mut previous = self.handle.take().or_else(|| self.retiring.take());
+        if let Some(handle) = &previous {
+            handle.request_shutdown();
         }
         let dir = self.data_dir.clone();
         self.share = inoink::share::load_config(&dir).unwrap_or_default();
@@ -285,13 +292,18 @@ impl InoInk {
         let account = creds.as_ref().map(|c| c.user_id.clone()).filter(|u| !u.is_empty()).unwrap_or_else(|| "local".to_string());
         let db = dir.join(DB_FILE);
         if account != self.account {
-            self.store = Some(Store::open(&db, &account).map_err(|e| format!("can't open the database: {e}"))?);
+            self.store = match Store::open(&db, &account) {
+                Ok(store) => Some(store),
+                Err(e) => {
+                    self.retiring = previous;
+                    return Err(format!("can't open the database: {e}"));
+                }
+            };
             self.cache = Cache::new(&dir.join("cache"), &account, cache_config(&self.settings));
             self.account = account;
             self.queue = None;
             self.last_undo = None;
             self.opening = None;
-            self.opening_page = None;
             self.prefetched.clear();
             self.last_sync = None;
             self.load_ui_state();
@@ -301,11 +313,15 @@ impl InoInk {
             match creds {
                 Some(c) => {
                     self.status = SyncStatus::Idle { last_sync: None };
-                    self.start_sync(c.app_config(), &db, self.hub.clone(), network_up)?;
+                    if let Err(e) = self.start_sync(c.app_config(), &db, self.hub.clone(), network_up, &mut previous) {
+                        self.retiring = previous;
+                        return Err(e);
+                    }
                 }
                 None => self.status = SyncStatus::NeedsSignIn,
             }
         }
+        self.retiring = previous;
         Ok(())
     }
 
@@ -472,7 +488,32 @@ impl InoInk {
         }
     }
 
+    pub(crate) fn page_loader(&mut self, hub: &Hub) -> &PageLoader {
+        self.page_loader.get_or_insert_with(|| {
+            let hub = hub.clone();
+            let fetcher = Arc::new(UreqFetcher::new(inoink::content::images::BROWSER_USER_AGENT));
+            PageLoader::start(fetcher, PageOptions::default(), Arc::new(move |event| {
+                hub.send(Event::WebPage(event)).ok();
+            }))
+        })
+    }
+
+    pub(crate) fn page_generation(&self) -> u64 {
+        self.page_generation.get()
+    }
+
+    fn cancel_pages(&self) {
+        // Invalidate even a Ready event already waiting in the UI queue.
+        self.page_generation.set(self.page_generation.get().wrapping_add(1));
+        if let Some(loader) = &self.page_loader {
+            loader.cancel_all();
+        }
+    }
+
     pub fn lifecycle(&self, l: Lifecycle) {
+        if matches!(l, Lifecycle::Suspend | Lifecycle::NetworkDown | Lifecycle::UsbShare) {
+            self.cancel_pages();
+        }
         if let Some(h) = &self.handle {
             h.set_lifecycle(l);
         }

@@ -303,7 +303,11 @@ pub fn apply(context: &mut Context, entry: &InoInkEntry, prompt_text: Option<&st
                 return Err("Enter the address of a feed or site".into());
             }
             enqueue(context, "quickadd", json!({"feed": feed}))?;
-            Ok(Some("Following. It appears after the next sync.".into()))
+            Ok(Some("Feed subscription queued. It appears after a successful sync.".into()))
+        }
+        InoInkEntry::SaveWebPage(url) => {
+            enqueue(context, "save_web_page", json!({"url": url}))?;
+            Ok(Some("Page queued for Read later. It will be saved when connected.".into()))
         }
         InoInkEntry::PromptRenameFeed(feed) => {
             let t = prompt_text.unwrap_or("").trim();

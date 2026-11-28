@@ -306,6 +306,7 @@ pub enum Event {
     OpenNext(ArticleId),
     /// Open a linked page in a reading view.
     OpenWebPage(String),
+    WebPage(::inoink::web::PageEvent),
     ArticleAction(ArticleId, ArticleAction),
     ArticleChanged(ArticleId),
     OpenImage(PathBuf),
@@ -477,6 +478,7 @@ pub enum ViewId {
     ImageViewer,
     LinkMenu,
     QrView,
+    WebPage,
     ArticleFooter,
     ArticleEnd,
 }

@@ -12,16 +12,19 @@ use plato_core::device::CURRENT_DEVICE;
 use plato_core::font::Fonts;
 use plato_core::framebuffer::Pixmap;
 use plato_core::frontlight::LightLevels;
-use plato_core::geom::{CycleDir, Point, Rectangle};
+use plato_core::geom::{CycleDir, Dir, Point, Rectangle};
 use plato_core::gesture::GestureEvent;
 use plato_core::input::{DeviceEvent, FingerStatus};
 use plato_core::metadata::TextAlign;
 use plato_core::settings::{Settings, DEFAULT_FONT_SIZE};
 use plato_core::view::common::locate_by_id;
-use plato_core::view::inoink::actions::{open_article, OpenResult};
+use plato_core::view::inoink::actions::{open_article, InoInkEntry, OpenResult};
+use plato_core::view::inoink::navigation_footer::FooterSlots;
+use plato_core::view::keyboard::Keyboard;
 use plato_core::view::inoink::state::InoInk;
 use plato_core::view::inoink::text_panel::{PresetAction, TextPanel};
 use plato_core::view::reader::Reader;
+use plato_core::view::search_bar::SearchBar;
 use plato_core::view::{EntryId, Event, RenderQueue, SliderId, View, ViewId};
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
@@ -42,7 +45,10 @@ struct Env {
 }
 
 fn long_article() -> String {
-    (0..60).map(|i| format!("<p>Paragraph {i} has enough words in it to fill the page several times over, so that every change of the text moves the page breaks.</p>")).collect()
+    (0..60).map(|i| {
+        let heading = if i == 0 { "<h2 id=\"begin\">Begin</h2>" } else if i == 30 { "<h2 id=\"middle\">Middle</h2>" } else { "" };
+        format!("{heading}<p>Paragraph {i} has enough words in it to fill the page several times over, so that every change of the text moves the page breaks.</p>")
+    }).collect()
 }
 
 fn env() -> Env {
@@ -206,6 +212,119 @@ fn text_changes_keep_the_first_word_of_the_page() {
     drive(&mut reader, &mut e, Event::Slider(SliderId::FontSize, 12.0, FingerStatus::Up));
     drive(&mut reader, &mut e, Event::Slider(SliderId::FontSize, DEFAULT_FONT_SIZE, FingerStatus::Up));
     assert_eq!(reader.location(), next);
+}
+
+fn footer(reader: &Reader) -> Rectangle {
+    *reader.child(locate_by_id(reader, ViewId::ArticleFooter).expect("persistent footer")).rect()
+}
+
+#[test]
+fn aa_and_search_stay_above_the_footer_and_back_uses_the_reader_event() {
+    let mut e = env();
+    let mut reader = open_panel(&mut e);
+    let at = reader.location();
+    assert_eq!(panel(&reader).rect().max.y, footer(&reader).min.y);
+
+    // Rotate with Aa open, then rotate back. Both layouts keep the anchor and the footer.
+    for dims in [(1680, 1264), (1264, 1680)] {
+        e.context.display.dims = dims;
+        reader.resize(Rectangle::from(dims), &e.tx, &mut RenderQueue::new(), &mut e.context);
+        assert_eq!(panel(&reader).rect().max.y, footer(&reader).min.y);
+    }
+    assert_eq!(reader.location(), at);
+    let back = FooterSlots::new(footer(&reader), true).back;
+
+    let mut bus = VecDeque::new();
+    plato_core::view::handle_event(&mut reader, &tap_rect(back), &e.tx, &mut bus,
+                                  &mut RenderQueue::new(), &mut e.context);
+    assert!(bus.is_empty(), "hidden footer has no Back target");
+    assert_eq!(reader.location(), at);
+
+    drive(&mut reader, &mut e, Event::Close(ViewId::TextPanel));
+    let middle = reader.rect().center();
+    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Tap(middle)));
+    let back = FooterSlots::new(plato_core::view::inoink::navigation_footer::footer_rect(*reader.rect(), CURRENT_DEVICE.dpi), true).back;
+    e.context.load_keyboard_layouts();
+    drive(&mut reader, &mut e, Event::Show(ViewId::SearchBar));
+    drive(&mut reader, &mut e, Event::Focus(Some(ViewId::ReaderSearchInput)));
+    let search = reader.children().iter().find(|v| v.is::<SearchBar>()).expect("search");
+    assert!(search.rect().max.y < footer(&reader).min.y);
+    let kb = reader.children().iter().find(|v| v.is::<Keyboard>()).expect("keyboard");
+    assert!(kb.rect().max.y < footer(&reader).min.y);
+    let visible_search = *search.rect();
+    let visible_keyboard = *kb.rect();
+    let position = (reader.location(), reader.page_position());
+    for shown in [false, true] {
+        drive(&mut reader, &mut e, Event::Toggle(ViewId::TopBottomBars));
+        let search = reader.children().iter().find(|v| v.is::<SearchBar>()).unwrap();
+        let kb = reader.children().iter().find(|v| v.is::<Keyboard>()).unwrap();
+        assert!(search.rect().max.y <= footer(&reader).min.y);
+        assert!(kb.rect().max.y <= footer(&reader).min.y);
+        assert_eq!(e.context.kb_rect, *kb.rect());
+        if shown {
+            assert_eq!(*search.rect(), visible_search);
+            assert_eq!(*kb.rect(), visible_keyboard);
+        }
+        assert_eq!((reader.location(), reader.page_position()), position);
+    }
+    plato_core::view::handle_event(&mut reader, &tap_rect(back), &e.tx, &mut bus,
+                                  &mut RenderQueue::new(), &mut e.context);
+    assert!(matches!(bus.pop_front(), Some(Event::Back)), "footer Back works with search open");
+    drive(&mut reader, &mut e, Event::Close(ViewId::SearchBar));
+    assert_eq!(footer(&reader).max.y, reader.rect().max.y);
+}
+
+#[test]
+fn footer_does_not_page_and_selection_can_end_over_it() {
+    for visible in [false, true] {
+        selection_can_end_over_footer(visible);
+    }
+}
+
+fn selection_can_end_over_footer(visible: bool) {
+    let mut e = env();
+    let mut reader = open_panel(&mut e);
+    drive(&mut reader, &mut e, Event::Close(ViewId::TextPanel));
+    drive(&mut reader, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Contents)));
+    assert!(sent(&e).iter().any(|evt| matches!(evt, Event::OpenHtml(..))));
+    if visible {
+        drive(&mut reader, &mut e, Event::Toggle(ViewId::TopBottomBars));
+    }
+    let at = reader.location();
+    drive(&mut reader, &mut e, Event::Page(CycleDir::Next));
+    let next = reader.location();
+    drive(&mut reader, &mut e, Event::Page(CycleDir::Previous));
+    let row = footer(&reader);
+    let center = row.center();
+    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Tap(center)));
+    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::HoldFingerShort(center, 0)));
+    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::Swipe {
+        dir: Dir::West, start: center, end: Point::new(50, center.y - 150),
+    }));
+    assert_eq!(reader.location(), at);
+    assert!(locate_by_id(&reader, ViewId::SelectionMenu).is_none());
+
+    assert_eq!(footer(&reader), row);
+
+    let screen = *reader.rect();
+    let mut pixmap = Pixmap::new(screen.width(), screen.height(), 1);
+    reader.render(&mut pixmap, screen, &mut e.context.fonts);
+    let word = (150..row.min.y / 2)
+        .find_map(|y| (120..screen.max.x - 120).find(|&x| pixmap.get_pixel(x as u32, y as u32).gray() < 100)
+            .map(|x| Point::new(x, y))).expect("ink in the upper half of the reading viewport");
+    let end = Point::new(word.x, center.y);
+    drive(&mut reader, &mut e, finger(FingerStatus::Down, word));
+    drive(&mut reader, &mut e, Event::Gesture(GestureEvent::HoldFingerShort(word, 0)));
+    drive(&mut reader, &mut e, finger(FingerStatus::Motion, end));
+    drive(&mut reader, &mut e, finger(FingerStatus::Up, end));
+    assert!(locate_by_id(&reader, ViewId::SelectionMenu).is_some(), "release over footer finishes the selection");
+    drive(&mut reader, &mut e, Event::Select(EntryId::HighlightSelection));
+    let highlights = e.context.inoink.store().unwrap().highlights(ArticleId(1)).unwrap();
+    assert_eq!(highlights.len(), 1);
+    let highlight = &highlights[0];
+    assert!(highlight.start_loc < highlight.end_loc);
+    assert!((at as i64..next as i64).contains(&highlight.end_loc), "no selection extends to text below the viewport");
+    assert_eq!(reader.location(), at);
 }
 
 #[test]

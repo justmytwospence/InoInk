@@ -1,10 +1,10 @@
 //! Full-screen enlargement of one article image, from the local cache only.
 //!
 //! Pinch or spread to zoom, or use the buttons at the bottom; drag to pan; double-tap to switch
-//! between fitting the screen and an enlargement around the tap. Each image's zoom and position
+//! between fitting the viewport and an enlargement around the tap. Each image's zoom and position
 //! are remembered for as long as InoInk runs.
 
-use crate::color::WHITE;
+use crate::color::{GRAY08, WHITE};
 use crate::context::Context;
 use crate::device::CURRENT_DEVICE;
 use crate::document::{open, Location};
@@ -12,13 +12,16 @@ use crate::font::Fonts;
 use crate::framebuffer::{Framebuffer, Pixmap, UpdateMode};
 use crate::geom::{Point, Rectangle};
 use crate::gesture::GestureEvent;
+use crate::input::DeviceEvent;
 use crate::view::button::Button;
 use crate::view::icon::Icon;
 use crate::view::{Bus, Event, Hub, Id, RenderData, RenderQueue, View, ViewId, ID_FEEDER};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// The largest zoom, relative to fitting the screen.
+use super::navigation_footer::{footer_rect, FooterSlots};
+
+/// The largest zoom, relative to fitting the viewport.
 pub const MAX_ZOOM: f32 = 4.0;
 /// The largest rendered image, in pixels: zooming stops before the pixmap outgrows the memory.
 pub const MAX_PIXELS: f32 = 24_000_000.0;
@@ -37,8 +40,8 @@ pub enum ZoomStep {
     Fit,
 }
 
-/// How an image was last shown: its zoom (1 fits the screen) and the point of the image at the
-/// centre of the screen, as fractions of its width and height.
+/// How an image was last shown: its zoom (1 fits the viewport) and the point of the image at the
+/// centre of the viewport, as fractions of its width and height.
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct ImageZoom {
     pub zoom: f32,
@@ -58,37 +61,27 @@ pub fn zoom_limit(dims: (f32, f32), fit_scale: f32) -> f32 {
 pub struct ImageView {
     id: Id,
     rect: Rectangle,
+    viewport: Rectangle,
     children: Vec<Box<dyn View>>,
+    controls: usize,
     path: PathBuf,
     fit_scale: f32,
     max_zoom: f32,
     zoom: f32,
     pixmap: Option<Pixmap>,
-    /// Top-left of the visible window inside the pixmap when it is larger than the screen.
+    /// Top-left of the visible window inside the pixmap when it is larger than the viewport.
     offset: Point,
     last_tap: Option<(Instant, Point)>,
 }
 
 impl ImageView {
     pub fn new(rect: Rectangle, path: PathBuf, context: &mut Context) -> ImageView {
-        let side = (rect.width().min(rect.height()) / 12) as i32;
-        let back = Icon::new("back", rect![rect.min, rect.min + side], Event::Back);
-        let mut children: Vec<Box<dyn View>> = vec![Box::new(back)];
-        // Three buttons centred at the bottom: zoom out, fit, zoom in.
-        let gap = side / 4;
-        let width = (rect.width() as i32 - 4 * gap) / 3;
-        let width = width.min(4 * side);
-        let total = 3 * width + 2 * gap;
-        let x0 = rect.min.x + (rect.width() as i32 - total) / 2;
-        let y1 = rect.max.y - gap;
-        for (i, (label, step)) in [("Zoom out", ZoomStep::Out), ("Fit", ZoomStep::Fit), ("Zoom in", ZoomStep::In)].into_iter().enumerate() {
-            let x = x0 + i as i32 * (width + gap);
-            children.push(Box::new(Button::new(rect![x, y1 - side, x + width, y1], Event::ImageZoom(step), label.to_string())));
-        }
         let mut view = ImageView {
             id: ID_FEEDER.next(),
             rect,
-            children,
+            viewport: rect,
+            children: Vec::new(),
+            controls: 0,
             path,
             fit_scale: 1.0,
             max_zoom: 1.0,
@@ -99,15 +92,39 @@ impl ImageView {
         };
         let remembered = context.inoink.image_zoom.get(&view.path).copied();
         view.zoom = remembered.map_or(1.0, |z| z.zoom);
+        view.layout_controls();
         view.load();
         if let Some(z) = remembered {
-            view.place(z.center, view.rect.center());
+            view.place(z.center, view.viewport.center());
         }
         view.sync_buttons();
         view
     }
 
-    /// The zoom (1 fits the screen).
+    fn layout_controls(&mut self) {
+        let footer = footer_rect(self.rect, CURRENT_DEVICE.dpi);
+        self.viewport = rect![self.rect.min.x, self.rect.min.y, self.rect.max.x, footer.min.y];
+        let side = (self.rect.width().min(self.rect.height()) / 12).min(self.viewport.height()) as i32;
+        let top_back = Icon::new("back", rect![self.rect.min, self.rect.min + side], Event::Back);
+        let slots = FooterSlots::new(footer, false);
+        let mut controls: Vec<Box<dyn View>> = vec![
+            Box::new(top_back),
+            Box::new(Button::new(slots.back, Event::Back, "← Back".into())),
+        ];
+        let center = slots.center;
+        let width = center.width() as i32;
+        for (i, (label, step)) in [("−", ZoomStep::Out), ("Fit", ZoomStep::Fit), ("+", ZoomStep::In)].into_iter().enumerate() {
+            let i = i as i32;
+            let cell = rect![center.min.x + i * width / 3, center.min.y,
+                             center.min.x + (i + 1) * width / 3, center.max.y];
+            controls.push(Box::new(Button::new(cell, Event::ImageZoom(step), label.into())));
+        }
+        let count = controls.len();
+        self.children.splice(..self.controls, controls);
+        self.controls = count;
+    }
+
+    /// The zoom (1 fits the viewport).
     pub fn zoom(&self) -> f32 {
         self.zoom
     }
@@ -129,24 +146,30 @@ impl ImageView {
 
     fn load(&mut self) {
         self.pixmap = None;
+        self.offset = Point::default();
+        self.fit_scale = 1.0;
+        self.max_zoom = 1.0;
+        if self.viewport.width() == 0 || self.viewport.height() == 0 {
+            return;
+        }
         let Some(mut doc) = open(&self.path) else { return };
         let Some((w, h)) = doc.dims(0) else { return };
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        self.fit_scale = (self.rect.width() as f32 / w).min(self.rect.height() as f32 / h);
+        self.fit_scale = (self.viewport.width() as f32 / w).min(self.viewport.height() as f32 / h);
         self.max_zoom = zoom_limit((w, h), self.fit_scale);
         self.zoom = self.zoom.clamp(1.0, self.max_zoom);
         let scale = self.fit_scale * self.zoom;
         self.pixmap = doc.pixmap(Location::Exact(0), scale, CURRENT_DEVICE.color_samples()).map(|(p, _)| p);
     }
 
-    /// Where the pixmap's top-left corner is drawn: centred while it is smaller than the screen.
+    /// Where the pixmap's top-left corner is drawn: centred while smaller than the viewport.
     fn origin(&self) -> Point {
-        let Some(p) = &self.pixmap else { return self.rect.min };
+        let Some(p) = &self.pixmap else { return self.viewport.min };
         Point::new(
-            self.rect.min.x + ((self.rect.width() as i32 - p.width as i32) / 2).max(0),
-            self.rect.min.y + ((self.rect.height() as i32 - p.height as i32) / 2).max(0),
+            self.viewport.min.x + ((self.viewport.width() as i32 - p.width as i32) / 2).max(0),
+            self.viewport.min.y + ((self.viewport.height() as i32 - p.height as i32) / 2).max(0),
         )
     }
 
@@ -170,8 +193,8 @@ impl ImageView {
 
     fn clamp(&mut self) {
         if let Some(p) = &self.pixmap {
-            let max_x = (p.width as i32 - self.rect.width() as i32).max(0);
-            let max_y = (p.height as i32 - self.rect.height() as i32).max(0);
+            let max_x = (p.width as i32 - self.viewport.width() as i32).max(0);
+            let max_y = (p.height as i32 - self.viewport.height() as i32).max(0);
             self.offset.x = self.offset.x.clamp(0, max_x);
             self.offset.y = self.offset.y.clamp(0, max_y);
         } else {
@@ -182,7 +205,7 @@ impl ImageView {
     /// Zooms to `zoom` keeping the image point under `anchor` where it is.
     fn set_zoom(&mut self, zoom: f32, anchor: Point, rq: &mut RenderQueue, context: &mut Context) {
         let zoom = zoom.clamp(1.0, self.max_zoom.max(1.0));
-        if !zoom.is_finite() || (zoom - self.zoom).abs() < 0.01 {
+        if self.pixmap.is_none() || !zoom.is_finite() || (zoom - self.zoom).abs() < 0.01 {
             return;
         }
         let frac = self.image_point(anchor);
@@ -208,14 +231,15 @@ impl ImageView {
         if self.pixmap.is_none() {
             return;
         }
-        let z = ImageZoom { zoom: self.zoom, center: self.image_point(self.rect.center()) };
+        let z = ImageZoom { zoom: self.zoom, center: self.image_point(self.viewport.center()) };
         context.inoink.image_zoom.insert(self.path.clone(), z);
     }
 
     fn sync_buttons(&mut self) {
         let (zoom, max) = (self.zoom, self.max_zoom);
-        for (i, disabled) in [zoom <= 1.0, zoom <= 1.0, zoom >= max - 0.01].into_iter().enumerate() {
-            if let Some(b) = self.children.get_mut(i + 1).and_then(|c| c.downcast_mut::<Button>()) {
+        let buttons = &mut self.children[self.controls - 3..self.controls];
+        for (button, disabled) in buttons.iter_mut().zip([zoom <= 1.0, zoom <= 1.0, zoom >= max - 0.01]) {
+            if let Some(b) = button.downcast_mut::<Button>() {
                 b.disabled = disabled || self.pixmap.is_none();
             }
         }
@@ -230,7 +254,8 @@ impl View for ImageView {
     fn handle_event(&mut self, evt: &Event, _hub: &Hub, _bus: &mut Bus, rq: &mut RenderQueue, context: &mut Context) -> bool {
         match *evt {
             Event::ImageZoom(step) => {
-                let center = self.rect.center();
+                self.last_tap = None;
+                let center = self.viewport.center();
                 match step {
                     ZoomStep::In => self.set_zoom(self.zoom * ZOOM_STEP, center, rq, context),
                     ZoomStep::Out => self.set_zoom(self.zoom / ZOOM_STEP, center, rq, context),
@@ -238,9 +263,9 @@ impl View for ImageView {
                 }
                 true
             }
-            Event::Gesture(GestureEvent::Tap(c)) if self.rect.includes(c) => {
+            Event::Gesture(GestureEvent::Tap(c)) if self.viewport.includes(c) => {
                 let now = Instant::now();
-                let near = (self.rect.width().min(self.rect.height()) / 10) as i32;
+                let near = (self.viewport.width().min(self.viewport.height()) / 10) as i32;
                 let double = self.last_tap.is_some_and(|(t, p)| now.duration_since(t) <= DOUBLE_TAP_DELAY && (p.x - c.x).abs() <= near && (p.y - c.y).abs() <= near);
                 if double {
                     self.last_tap = None;
@@ -251,17 +276,24 @@ impl View for ImageView {
                 }
                 true
             }
-            Event::Gesture(GestureEvent::Spread { center, factor, .. }) | Event::Gesture(GestureEvent::Pinch { center, factor, .. }) if self.rect.includes(center) => {
-                if factor.is_finite() && factor > 0.0 {
+            Event::Gesture(GestureEvent::Spread { center, factor, starts, .. } | GestureEvent::Pinch { center, factor, starts, .. })
+                if starts.is_some() || self.rect.includes(center) => {
+                if self.viewport.includes(center) && factor.is_finite() && factor > 0.0 &&
+                    starts.is_none_or(|points| points.into_iter().all(|p| self.viewport.includes(p))) {
                     self.set_zoom(self.zoom * factor, center, rq, context);
                 }
                 true
             }
+            Event::Gesture(GestureEvent::Rotate { starts: Some(starts), .. })
+                if starts.into_iter().any(|p| !self.viewport.includes(p)) => true,
             Event::Gesture(GestureEvent::Swipe { start, end, .. }) | Event::Gesture(GestureEvent::SlantedSwipe { start, end, .. }) if self.rect.includes(start) => {
-                self.pan(end - start, rq, context);
+                if self.viewport.includes(start) {
+                    self.pan(end - start, rq, context);
+                }
                 true
             }
-            Event::Gesture(GestureEvent::HoldFingerShort(c, ..)) if self.rect.includes(c) => true,
+            Event::Gesture(GestureEvent::Tap(c) | GestureEvent::HoldFingerShort(c, ..) | GestureEvent::HoldFingerLong(c, ..)) if self.rect.includes(c) => true,
+            Event::Device(DeviceEvent::Finger { position, .. }) if self.rect.includes(position) && !self.viewport.includes(position) => true,
             _ => false,
         }
     }
@@ -269,11 +301,30 @@ impl View for ImageView {
     fn render(&self, fb: &mut dyn Framebuffer, _rect: Rectangle, _fonts: &mut Fonts) {
         fb.draw_rectangle(&self.rect, WHITE);
         if let Some(p) = &self.pixmap {
-            let w = (p.width as i32).min(self.rect.width() as i32);
-            let h = (p.height as i32).min(self.rect.height() as i32);
+            let w = (p.width as i32).min(self.viewport.width() as i32);
+            let h = (p.height as i32).min(self.viewport.height() as i32);
             let frame = rect![self.offset.x, self.offset.y, self.offset.x + w, self.offset.y + h];
             fb.draw_framed_pixmap(p, &frame, self.origin());
         }
+        if self.viewport.max.y < self.rect.max.y {
+            let y = self.viewport.max.y;
+            fb.draw_rectangle(&rect![self.rect.min.x, y, self.rect.max.x, y + 1], GRAY08);
+        }
+    }
+
+    fn resize(&mut self, rect: Rectangle, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
+        let center = self.image_point(self.viewport.center());
+        self.rect = rect;
+        self.last_tap = None;
+        self.layout_controls();
+        self.load();
+        self.place(center, self.viewport.center());
+        self.sync_buttons();
+        self.remember(context);
+        for overlay in &mut self.children[self.controls..] {
+            overlay.resize(rect, hub, rq, context);
+        }
+        self.refresh(rq);
     }
 
     fn rect(&self) -> &Rectangle {
@@ -294,6 +345,10 @@ impl View for ImageView {
 
     fn id(&self) -> Id {
         self.id
+    }
+
+    fn is_background(&self) -> bool {
+        true
     }
 
     fn view_id(&self) -> Option<ViewId> {

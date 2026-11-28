@@ -1,5 +1,6 @@
 **/*.rs.bk
 /target
+/.dev/
 /extra
 /archives
 /resources
