@@ -15,6 +15,8 @@
 # checksums are checked once, at install), and it must not have failed to load before (LOADFAIL,
 # written by inoink-run.sh). A damaged release falls back to the previous one, with a notice; with
 # none usable the Kobo interface keeps running and --why explains.
+# A restart from InoInk (INOINK_RELAUNCH, see inoink-run.sh) arrives here with the Kobo interface
+# already stopped.
 BASE=$(cd "$(dirname "$0")/.." && pwd) || exit 1
 MODE=${1:-}
 mkdir -p "$BASE/data" "$BASE/releases"
@@ -147,6 +149,14 @@ apply_update
 [ -n "${INOINK_UPDATE_ONLY:-}" ] && exit 0
 
 if ! pick; then
+	if [ -n "${INOINK_RELAUNCH:-}" ]; then
+		# Restart InoInk found nothing to start, and the Kobo interface is already stopped: a
+		# reboot is the safe way back on every model.
+		log "restart: no release can start; rebooting"
+		sync
+		reboot
+		exit 1
+	fi
 	# The Kobo interface was never stopped: nothing to restore.
 	echo "InoInk can't start: $WHY. Reinstall it." >&2
 	exit 1

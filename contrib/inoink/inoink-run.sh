@@ -2,6 +2,8 @@
 # Runs InoInk with the normal Kobo interface stopped, then restores it. Adapted from Plato's
 # launcher. Started by the dispatcher (../../current/inoink.sh); the working directory is this
 # release directory, INOINK_DATA and INOINK_SETTINGS point into the data directory.
+# Restart InoInk (the app leaves /tmp/inoink-restart) starts it again through the dispatcher
+# without restoring the Kobo interface.
 
 WORKDIR=$(dirname "$0")
 cd "$WORKDIR" || exit 1
@@ -28,7 +30,11 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 echo $$ > "$LOCK/pid"
 # Left by the app when the Wi-Fi was never used; one from an earlier run never counts.
-rm -f /tmp/inoink-nickel
+rm -f /tmp/inoink-nickel /tmp/inoink-restart
+# Set by a restart (end of this script, through the dispatcher): the Kobo interface is already stopped.
+RELAUNCH=${INOINK_RELAUNCH:-}
+RELAUNCH_BPP=${INOINK_ORIG_BPP:-}
+unset INOINK_RELAUNCH INOINK_ORIG_BPP
 
 # Restore the Kobo interface exactly once, however we leave.
 RESTORED=0
@@ -43,12 +49,13 @@ restore() {
 	elif [ -e /tmp/power_off ] ; then
 		sync
 		poweroff -f
-	elif [ "$PLATFORM" = "mt8113t-ntx" ] && [ -z "$INOINK_RESTART_NICKEL" ] && ! { [ -e /tmp/inoink-nickel ] && [ "$INOINK_WIFI" = 0 ]; } ; then
+	elif [ "$PLATFORM" = "mt8113t-ntx" ] && [ -z "$INOINK_RESTART_NICKEL" ] && ! { [ -e /tmp/inoink-nickel ] && [ "$INOINK_WIFI" = 0 ] && [ -z "${INOINK_WIFI_USED:-}" ]; } ; then
 		# MediaTek Kobos (Libra Colour, Clara Colour/BW): restarting Nickel after another app
 		# has used the Wi-Fi or Bluetooth chip can crash the kernel while Nickel reloads the
 		# chip's drivers (koreader/koreader#12739). The device then reboots uncleanly and may
 		# come up in the setup screens. A clean reboot is the safe way back, unless the Wi-Fi
-		# stayed off for the whole session (off at launch, and the app leaves /tmp/inoink-nickel).
+		# stayed off for the whole session (off at launch, and the app leaves /tmp/inoink-nickel) in
+		# every run since the Kobo interface stopped (INOINK_WIFI_USED, set by a restart).
 		echo "--- $(date) rebooting into the Kobo interface (MediaTek)" >> "$INOINK_DATA/inoink.log"
 		sync
 		reboot
@@ -66,8 +73,10 @@ INOINK_SET_FRAMEBUFFER_DEPTH=1
 # shellcheck disable=SC1091
 [ -e "$INOINK_DATA/config.sh" ] && . "$INOINK_DATA/config.sh"
 
-# shellcheck disable=SC2046
-export $(grep -sE '^(INTERFACE|WIFI_MODULE|DBUS_SESSION_BUS_ADDRESS|NICKEL_HOME|LANG)=' /proc/"$(pidof -s nickel)"/environ)
+if [ -z "$RELAUNCH" ]; then
+	# shellcheck disable=SC2046
+	export $(grep -sE '^(INTERFACE|WIFI_MODULE|DBUS_SESSION_BUS_ADDRESS|NICKEL_HOME|LANG)=' /proc/"$(pidof -s nickel)"/environ)
+fi
 # Start with the light and Wi-Fi state the Kobo was using (read before Nickel stops).
 # INOINK_SYSROOT and INOINK_KOBO_CONF exist so the tests can stand in for the device.
 SYSROOT=${INOINK_SYSROOT:-}
@@ -95,11 +104,16 @@ INOINK_FL_COLOR=
 for f in /sys/class/leds/aw99703-bl_FL1/color /sys/class/backlight/lm3630a_led/color /sys/class/backlight/tlc5947_bl/color; do
 	if [ -r "$SYSROOT$f" ]; then INOINK_FL_COLOR=$(cat "$SYSROOT$f" 2>/dev/null); break; fi
 done
+# On a restart the app keeps its own light settings.
+if [ -n "$RELAUNCH" ]; then
+	INOINK_FL_WHITE=
+	INOINK_FL_COLOR=
+fi
 INOINK_WIFI=0
 if [ -d "$SYSROOT/sys/class/net/${INTERFACE:-wlan0}" ]; then
 	if [ "$(cat "$SYSROOT/sys/class/net/${INTERFACE:-wlan0}/operstate" 2>/dev/null)" = up ] || [ -n "$(pidof wpa_supplicant 2>/dev/null)" ]; then INOINK_WIFI=1; fi
 fi
-LAUNCH_NOTE="light sys=$sys_white conf=$conf_level state=$conf_state -> $INOINK_FL_WHITE color=$INOINK_FL_COLOR wifi=$INOINK_WIFI"
+LAUNCH_NOTE="light sys=$sys_white conf=$conf_level state=$conf_state -> $INOINK_FL_WHITE color=$INOINK_FL_COLOR wifi=$INOINK_WIFI${RELAUNCH:+ (restart)}"
 export INOINK_FL_WHITE INOINK_FL_COLOR INOINK_WIFI
 sync
 killall -TERM nickel hindenburg sickel fickel adobehost foxitpdf iink dhcpcd-dbus dhcpcd fmon > /dev/null 2>&1
@@ -166,7 +180,9 @@ export LD_LIBRARY_PATH="$(pwd)/libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 LOG="$INOINK_DATA/inoink.log"
 [ -e "$LOG" ] && [ "$(stat -c '%s' "$LOG")" -gt $((1<<18)) ] && mv "$LOG" "$INOINK_DATA/inoink.old.log"
 
-if [ "$INOINK_SET_FRAMEBUFFER_DEPTH" ] ; then
+if [ -n "$RELAUNCH" ]; then
+	ORIG_BPP=$RELAUNCH_BPP   # the depth from before the first launch
+elif [ "$INOINK_SET_FRAMEBUFFER_DEPTH" ] ; then
 	case "${PRODUCT}:${MODEL_NUMBER}" in
 		kraken:*|pixie:*|dragon:*|phoenix:*|dahlia:*|alyssum:*|pika:*|daylight:*|star:375|snow:374)
 			[ -x ./bin/utils/fbdepth ] && ORIG_BPP=$(./bin/utils/fbdepth -g)
@@ -198,4 +214,25 @@ if [ "$STATUS" = 127 ]; then
 	} >> "$LOG" 2>&1
 fi
 echo "--- exited with status $STATUS" >> "$LOG"
+# Restart InoInk: start again through the dispatcher, which installs a waiting update and picks
+# the release, without restoring the Kobo interface. Whether the Wi-Fi chip was used goes along,
+# so that quitting later still reboots a MediaTek Kobo. exec: this release may be replaced.
+DISPATCH=$(pwd)/../../current/inoink.sh
+if [ -e /tmp/inoink-restart ]; then
+	rm -f /tmp/inoink-restart
+	if [ "$STATUS" = 0 ] && [ -f "$DISPATCH" ]; then
+		USED=1
+		{ [ -e /tmp/inoink-nickel ] && [ "$INOINK_WIFI" = 0 ] && [ -z "${INOINK_WIFI_USED:-}" ]; } && USED=
+		rm -f /tmp/inoink-nickel
+		echo "--- $(date) restarting InoInk${USED:+ (Wi-Fi used)}" >> "$LOG"
+		trap - EXIT INT TERM HUP
+		rm -rf "$LOCK"
+		INOINK_RELAUNCH=1
+		INOINK_ORIG_BPP=${ORIG_BPP:-}
+		INOINK_WIFI_USED=$USED
+		export INOINK_RELAUNCH INOINK_ORIG_BPP INOINK_WIFI_USED
+		exec sh "$DISPATCH"
+	fi
+	echo "--- $(date) restart not possible (status $STATUS); restoring the Kobo interface" >> "$LOG"
+fi
 exit 0

@@ -212,6 +212,7 @@ that was merged.
 | Untested firmware (`export INOINK_CHECK_FIRMWARE=4.99.0` in `data/config.sh`): the notice page shows once, leaving it reaches the list, not shown on the next start; the `device check:` log line | NOT RUN |
 | Launch shows "Opening InoInk" at once; the `startup:` lines in `inoink.log` show the list arriving no later than before | NOT RUN |
 | Quit shows "Closing InoInk" at once ("Restarting the Kobo" when a MediaTek Kobo reboots); an open article keeps its position | NOT RUN |
+| Restart InoInk: "Restarting InoInk" shows at once and InoInk opens again in seconds without the Kobo interface or a reboot; an open article keeps its position; light and Wi-Fi state are kept; a waiting INSTALL.TGZ is installed; on a MediaTek Kobo after the Wi-Fi was used, the menu still says Quit (the Kobo restarts) and quitting reboots | NOT RUN |
 | Physical page buttons and touch navigation | NOT RUN |
 | Colour images render in articles and in the enlargement view | NOT RUN |
 | Image viewer: pinch and spread zoom, Zoom out / Fit / Zoom in, drag to pan, double-tap fit and 2x; reopening the image keeps its zoom | NOT RUN |

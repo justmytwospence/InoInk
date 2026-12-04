@@ -274,6 +274,11 @@ Wi-Fi on whenever you are signed in, so on these models quitting always restarts
 you want quick quits on a MediaTek Kobo, keep Wait for Wi-Fi and turn the Wi-Fi on with the top
 bar icon when you want to sync. See [INOINK-POWER.md](INOINK-POWER.md#wi-fi).
 
+**Restart InoInk** (main menu) closes InoInk and opens it again in a few seconds without starting the
+Kobo interface, so it never reboots the Kobo, on any model. It installs an update that is waiting, as
+opening InoInk does. A later Quit still reboots a MediaTek Kobo if the Wi-Fi was used at any point since
+the Kobo interface stopped.
+
 ## Update
 
 Run the install command again with the new package. Only `.adds/inoink/releases` and the small

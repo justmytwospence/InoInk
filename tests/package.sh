@@ -263,6 +263,62 @@ check "light known to be off stays off" grep -q "fl=0 " "$B/data/ran.log"
 check "launch line is logged" grep -q "^launch: light sys=0" "$B/data/inoink.log"
 check "device line is logged" grep -q "^device: product=" "$B/data/inoink.log"
 
+# --- launcher: Restart InoInk starts again through the dispatcher, without the Kobo interface ----
+unset PLATFORM INOINK_SYSROOT INTERFACE
+fake_restart() { # release: the first run asks for a restart, the second just exits
+	printf '#!/bin/sh\necho "%s ran fl=$INOINK_FL_WHITE used=$INOINK_WIFI_USED" >> "$INOINK_DATA/ran.log"\nif [ -e "$INOINK_DATA/restarted" ]; then [ -n "${FAKE_SECOND_NICKEL:-}" ] && touch /tmp/inoink-nickel; else touch "$INOINK_DATA/restarted" /tmp/inoink-restart; [ -n "${FAKE_FIRST_NICKEL:-}" ] && touch /tmp/inoink-nickel; fi\nexit 0\n' "$1" > "$B/releases/$1/inoink"
+	chmod +x "$B/releases/$1/inoink"
+	sh scripts/release-manifest.sh "$B/releases/$1"
+}
+restart_run() { # [release]: runs that release's launcher (default: the active one)
+	r=${1:-$(cat "$B/active-release")}
+	rm -f "$B/data/ran.log" "$B/data/nickel.log" "$B/data/restarted" "$WORK/calls.log" /tmp/inoink-restart /tmp/inoink-nickel
+	rm -rf /tmp/inoink.lock
+	PATH="$STUBS:$PATH" INOINK_DATA="$B/data" sh "$B/releases/$r/inoink-run.sh" > /dev/null 2>&1 < /dev/null
+	sleep 2
+}
+second_run() { sed -n 2p "$B/data/ran.log"; }
+
+fake_restart 1.2.0
+check "an update can wait while InoInk runs" sh scripts/install-inoink.sh "$WORK/pkg-1.1.0.tar.gz" "$KOBO"
+echo 30 > "$SYS/sys/class/backlight/mxc_msp430.0/brightness"; echo down > "$SYS/sys/class/net/wlan0/operstate"
+INOINK_SYSROOT="$SYS" INOINK_KOBO_CONF="$WORK/conf" INTERFACE=wlan0 restart_run 1.2.0
+unset INOINK_SYSROOT INOINK_KOBO_CONF INTERFACE
+check "the first run starts with the Kobo's light" grep -q "^1.2.0 ran fl=30 " "$B/data/ran.log"
+check "Restart InoInk installs the waiting update and starts it" grep -q "^inoink 1.1.0 ran" "$B/data/ran.log"
+check "the update is active" test "$(cat "$B/active-release")" = 1.1.0
+check "the restarted app keeps its own light" grep -q "^inoink 1.1.0 ran fl= " "$B/data/ran.log"
+check "the Kobo interface is restored once, after the restarted run" test "$(wc -l < "$B/data/nickel.log" | tr -d ' ')" = 1
+check_not "a restart does not reboot" grep -q "^reboot" "$WORK/calls.log"
+check "the log records the restart" grep -q "restarting InoInk" "$B/data/inoink.log"
+check "the request is consumed" test ! -e /tmp/inoink-restart
+check "lock released after the restarted run" test ! -d /tmp/inoink.lock
+
+fake_restart 1.1.0
+PLATFORM=mt8113t-ntx INOINK_SYSROOT="$WORK/nowifi" FAKE_SECOND_NICKEL=1 restart_run
+unset PLATFORM INOINK_SYSROOT FAKE_SECOND_NICKEL
+check "the restarted app hears an earlier run used the Wi-Fi" test "$(second_run)" = "1.1.0 ran fl= used=1"
+check "MediaTek: quitting after such a restart still reboots" grep -q "^reboot" "$WORK/calls.log"
+check "and does not restart Nickel" test ! -e "$B/data/nickel.log"
+
+PLATFORM=mt8113t-ntx INOINK_SYSROOT="$WORK/nowifi" FAKE_FIRST_NICKEL=1 FAKE_SECOND_NICKEL=1 restart_run
+unset PLATFORM INOINK_SYSROOT FAKE_FIRST_NICKEL FAKE_SECOND_NICKEL
+check "with the Wi-Fi never used, the restarted app is told so" test "$(second_run)" = "1.1.0 ran fl= used="
+check "MediaTek: quitting then restarts Nickel directly" test "$(wc -l < "$B/data/nickel.log" | tr -d ' ')" = 1
+check_not "without a reboot" grep -q "^reboot" "$WORK/calls.log"
+
+echo bogus > "$B/active-release"; echo bogus > "$B/previous-release"
+restart_run 1.1.0
+check "a restart that finds nothing to start reboots" grep -q "^reboot" "$WORK/calls.log"
+check "and does not restart Nickel" test ! -e "$B/data/nickel.log"
+check "the log says why" grep -q "restart: no release can start" "$B/data/inoink.log"
+printf '1.1.0\n' > "$B/active-release"; printf '1.2.0\n' > "$B/previous-release"
+
+printf '#!/bin/sh\ntouch /tmp/inoink-restart\nexit 3\n' > "$B/releases/1.1.0/inoink"
+restart_run
+check "a failing app's restart request restores the Kobo interface instead" test "$(wc -l < "$B/data/nickel.log" | tr -d ' ')" = 1
+check "and clears the request" test ! -e /tmp/inoink-restart
+
 # --- removal ---------------------------------------------------------------------------------------
 check "removal succeeds" sh scripts/remove-inoink.sh "$KOBO"
 check "release removed" test ! -d "$B/releases"

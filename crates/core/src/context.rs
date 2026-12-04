@@ -50,6 +50,9 @@ pub struct Context {
     /// The Wi-Fi is on because a sync asked for it ("Turn on Wi-Fi to sync"), not because the
     /// user switched it on: it goes off again when the sync is over, at sleep and at quit.
     pub wifi_for_sync: bool,
+    /// The launcher can start InoInk again without the Kobo interface (Main menu > Restart InoInk).
+    /// Only the Kobo app sets it; the emulator leaves it off.
+    pub can_restart: bool,
 }
 
 impl Context {
@@ -65,7 +68,7 @@ impl Context {
                   battery, frontlight, lightsensor,
                   kb_rect: Rectangle::default(), rng, plugged: false, covered: false,
                   shared: false, online: false, wifi_used: false,
-                  wifi_for_sync: false }
+                  wifi_for_sync: false, can_restart: false }
     }
 
     pub fn load_keyboard_layouts(&mut self) {

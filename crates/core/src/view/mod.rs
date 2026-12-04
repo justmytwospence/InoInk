@@ -640,6 +640,7 @@ pub enum EntryId {
     Refresh,
     TakeScreenshot,
     Reboot,
+    Restart,
     Quit,
 }
 
