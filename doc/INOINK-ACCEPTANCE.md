@@ -211,7 +211,7 @@ that was merged.
 | No usable release: the Kobo interface stays, NickelMenu shows "InoInk can't start" with what is wrong; reinstalling fixes it | NOT RUN |
 | Untested firmware (`export INOINK_CHECK_FIRMWARE=4.99.0` in `data/config.sh`): the notice page shows once, leaving it reaches the list, not shown on the next start; the `device check:` log line | NOT RUN |
 | Launch shows "Opening InoInk" at once; the `startup:` lines in `inoink.log` show the list arriving no later than before | NOT RUN |
-| Quit shows "Closing InoInk" at once ("Restarting the Kobo" when a MediaTek Kobo reboots); an open article keeps its position | NOT RUN |
+| Quit shows "Closing InoInk" at once; an open article keeps its position | NOT RUN |
 | Physical page buttons and touch navigation | NOT RUN |
 | Colour images render in articles and in the enlargement view | NOT RUN |
 | Image viewer: pinch and spread zoom, Zoom out / Fit / Zoom in, drag to pan, double-tap fit and 2x; reopening the image keeps its zoom | NOT RUN |
@@ -267,7 +267,10 @@ that was merged.
 | Archive and bulk Read/Unread/Save/Unsave update silently with rows unobscured; Main menu > Undo last change remains available after paging and returning from a reader, even after waiting beyond six seconds, and restores silently without a timer | NOT RUN |
 | Comments: thread lines continue across pages, two indents at most with ↳ beyond, ⁂ before each thread, reply count and Skip › on the first comment, OP marked, ages, Thread k of n in the top margin | NOT RUN |
 | Article bar: the title is left-aligned and inert; the footer Back leaves the reader | NOT RUN |
-| MediaTek quick quit: Wi-Fi off at launch and never turned on, Quit says "Quit", the closing screen says Closing InoInk and the Kobo interface returns without a reboot (repeat several times, then use USB and the Wi-Fi in Nickel normally); after turning the Wi-Fi on, the menu says Quit (the Kobo restarts) and the Kobo reboots | NOT RUN |
+| MediaTek quick quit: Wi-Fi off at launch and never turned on, Quit says "Quit", the closing screen says Closing InoInk and the Kobo interface returns without a reboot (repeat several times, then use USB and the Wi-Fi in Nickel normally) | NOT RUN |
+| MediaTek quick quit after Wi-Fi use: Wi-Fi turned on in InoInk, Quit, the Kobo interface returns without a reboot | PASS 2026-12-04 (Libra Colour 4.46.23852, 0.19.0-dev.2.c8e1d36 with the former `INOINK_RESTART_NICKEL=1` override; owner report, one run) |
+| The same with this branch's build, repeated several times, with the Wi-Fi left on and turned off before quitting, then USB and the Wi-Fi in Nickel used normally | NOT RUN |
+| MediaTek with Bluetooth on in the Kobo interface before launch: quitting reboots cleanly (`rebooting into the Kobo interface (MediaTek, Bluetooth on)` in `inoink.log`) | NOT RUN |
 | Toasts appear centred just below the top bar, one at a time (a new one replaces the old); no "Full text" or "Saved to Karakeep" confirmations | NOT RUN |
 | New bar: unseen unread headlines show a 4 dp left bar that stays while in the list and is gone after an article, waking or switching lists; it reads clearly without looking heavy | NOT RUN |
 | Saved headlines show only the ribbon | NOT RUN |
@@ -321,7 +324,7 @@ that was merged.
 | Turn on Wi-Fi to sync, Wi-Fi switched on with the icon (or on at launch): it stays on after syncs and comes back after a wake | NOT RUN |
 | Turn on Wi-Fi to sync: a change made offline turns the Wi-Fi on at most every 15 minutes; tapping the icon off while it connects leaves it off | NOT RUN |
 | Turn on Wi-Fi to sync with no reachable network: the Wi-Fi goes off after about a minute; after three such attempts the status says "Sync stopped after 3 failures: tap sync to retry" and nothing turns the Wi-Fi on until a wake or a tap | NOT RUN |
-| Turn on Wi-Fi to sync on a MediaTek Kobo: the menu says Quit (the Kobo restarts) after the launch sync, and quitting restarts the Kobo cleanly | NOT RUN |
+| Turn on Wi-Fi to sync on a MediaTek Kobo: after the launch sync, quitting returns to the Kobo interface without a reboot | NOT RUN |
 | Sleep during a sync that turned the Wi-Fi on: the Wi-Fi is off during sleep and not back at wake until the wake sync asks for it | NOT RUN |
 | Live API contract (`inoink-cli acceptance --live`, read-only, run from the computer) | PASS 2026-11-11: all 7 read endpoints; real limits 2000 per zone (zone 1 usage 154 before the run) |
 

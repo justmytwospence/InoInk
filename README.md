@@ -254,10 +254,9 @@ More detail, including security notes and everyday use: [doc/INOINK-SETUP.md](do
   transparent parts let the page show through (until there is a PNG there, the page shows on its
   own). The screen is drawn from what is already on the Kobo: going to sleep never waits for the
   network. See [doc/INOINK-SETUP.md](doc/INOINK-SETUP.md#sleep-screen).
-- **Quitting:** on MediaTek models (Libra Colour, Clara Colour, Clara BW, Elipsa 2E), quitting after the Wi-Fi was used restarts the Kobo (about half a minute), because restarting
-  only the Kobo interface can then crash it. With the Wi-Fi off from start to quit, it returns to
-  the Kobo interface directly (so not with Turn on Wi-Fi to sync, which uses the Wi-Fi at launch). The menu says which: Quit, or Quit (the Kobo restarts). See
-  [doc/INOINK-SETUP.md](doc/INOINK-SETUP.md#quitting).
+- **Quitting:** returns to the Kobo interface in a few seconds. On MediaTek models (Libra Colour, Clara Colour, Clara BW, Elipsa 2E) with
+  the Kobo's Bluetooth on, quitting restarts the Kobo instead (about half a minute), because restarting only the Kobo interface can then
+  crash it. See [doc/INOINK-SETUP.md](doc/INOINK-SETUP.md#quitting).
 
 ## Build from source
 

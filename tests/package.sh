@@ -199,36 +199,32 @@ check "reboot requested by the app is performed" grep -q "^reboot" "$WORK/calls.
 check "Nickel is not restarted when rebooting" test ! -e "$B/data/nickel.log"
 rm -f /tmp/reboot
 
-# MediaTek models reboot instead of restarting Nickel (kernel crash when Nickel reloads the
-# Wi-Fi drivers), unless explicitly overridden.
+# MediaTek models restart Nickel directly, unless the Kobo's Bluetooth service runs (kernel crash
+# when Nickel reloads the drivers, koreader/koreader#12739) or a reboot is forced.
+# (Assignments before a function call outlive it in some shells: clear them after each.)
+cp "$STUBS/pidof" "$WORK/pidof.bak"
+printf '#!/bin/sh\necho "pidof $*" >> "%s/calls.log"\ncase "$*" in *btservice*) [ -n "${FAKE_BT:-}" ] && echo 123 && exit 0 ;; esac\nexit 1\n' "$WORK" > "$STUBS/pidof"
 rm -f "$B/data/nickel.log" "$WORK/calls.log"
 PLATFORM=mt8113t-ntx run_launcher; sleep 2
-check "MediaTek exit reboots cleanly" grep -q "^reboot" "$WORK/calls.log"
-check "MediaTek exit does not restart Nickel" test ! -e "$B/data/nickel.log"
+unset PLATFORM
+check "MediaTek exit restarts Nickel directly" test "$(wc -l < "$B/data/nickel.log" | tr -d ' ')" = 1
+check_not "MediaTek exit does not reboot" grep -q "^reboot" "$WORK/calls.log"
 rm -f "$B/data/nickel.log" "$WORK/calls.log"
-PLATFORM=mt8113t-ntx INOINK_RESTART_NICKEL=1 run_launcher; sleep 2
-check "the override restarts Nickel instead" test "$(wc -l < "$B/data/nickel.log" | tr -d ' ')" = 1
-
-# MediaTek: Nickel restarts directly when the app reports the Wi-Fi unused and it was off at launch.
-# (Assignments before a function call outlive it in some shells: clear the earlier ones.)
-unset INOINK_RESTART_NICKEL PLATFORM INOINK_SYSROOT INTERFACE
-mkdir -p "$WORK/nowifi" "$WORK/wifisys/sys/class/net/wlan0"; printf 'up\n' > "$WORK/wifisys/sys/class/net/wlan0/operstate"
-printf '#!/bin/sh\ntouch /tmp/inoink-nickel\nexit 0\n' > "$B/releases/1.2.0/inoink"
+PLATFORM=mt8113t-ntx FAKE_BT=1 run_launcher; sleep 2
+unset PLATFORM FAKE_BT
+check "MediaTek exit with Bluetooth running reboots cleanly" grep -q "^reboot" "$WORK/calls.log"
+check "and does not restart Nickel" test ! -e "$B/data/nickel.log"
+check "the log says why" grep -q "rebooting into the Kobo interface (MediaTek, Bluetooth on)" "$B/data/inoink.log"
 rm -f "$B/data/nickel.log" "$WORK/calls.log"
-PLATFORM=mt8113t-ntx INOINK_SYSROOT="$WORK/nowifi" run_launcher; sleep 2
-check "MediaTek exit restarts Nickel when the Wi-Fi was unused" test "$(wc -l < "$B/data/nickel.log" | tr -d ' ')" = 1
-check_not "MediaTek exit with the Wi-Fi unused does not reboot" grep -q "^reboot" "$WORK/calls.log"
-check "the marker is consumed" test ! -e /tmp/inoink-nickel
+PLATFORM=mt8113t-ntx INOINK_REBOOT_ON_QUIT=1 run_launcher; sleep 2
+unset PLATFORM INOINK_REBOOT_ON_QUIT
+check "INOINK_REBOOT_ON_QUIT forces the reboot" grep -q "^reboot" "$WORK/calls.log"
+check "and does not restart Nickel either" test ! -e "$B/data/nickel.log"
 rm -f "$B/data/nickel.log" "$WORK/calls.log"
-PLATFORM=mt8113t-ntx INOINK_SYSROOT="$WORK/wifisys" INTERFACE=wlan0 run_launcher; sleep 2
-check "MediaTek reboots when the Wi-Fi was on at launch" grep -q "^reboot" "$WORK/calls.log"
-rm -f /tmp/inoink-nickel
-printf '#!/bin/sh\nexit 0\n' > "$B/releases/1.2.0/inoink"
-touch /tmp/inoink-nickel; rm -f "$B/data/nickel.log" "$WORK/calls.log"
-PLATFORM=mt8113t-ntx INOINK_SYSROOT="$WORK/nowifi" run_launcher; sleep 2
-check "a stale marker from an earlier run is ignored" grep -q "^reboot" "$WORK/calls.log"
-rm -f /tmp/inoink-nickel
-unset PLATFORM INOINK_SYSROOT INTERFACE
+FAKE_BT=1 run_launcher; sleep 2
+unset FAKE_BT
+check "other models restart Nickel even with Bluetooth" test "$(wc -l < "$B/data/nickel.log" | tr -d ' ')" = 1
+cp "$WORK/pidof.bak" "$STUBS/pidof"
 
 # Termination by signal restores Nickel too.
 printf '#!/bin/sh\nsleep 30\n' > "$B/releases/1.2.0/inoink"

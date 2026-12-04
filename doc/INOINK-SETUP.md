@@ -257,22 +257,16 @@ and the network; not in CI).
 
 ## Quitting
 
-On MediaTek Kobos (Libra Colour, Clara Colour, Clara BW, Elipsa 2E), quitting InoInk after the Wi-Fi was
-used **reboots** the Kobo instead of restarting its interface directly. Restarting the interface
-after another app has used the Wi-Fi chip can crash the kernel (koreader/koreader#12739); the
-device then reboots uncleanly and may show its setup screens. A clean reboot takes about half a
-minute and avoids that. When the Wi-Fi was off as InoInk started and stayed off, InoInk never
-touches the chip, and quitting returns to the Kobo interface directly, in a few seconds. The menu
-says which will happen: Quit, or Quit (the Kobo restarts). To
-restart the interface directly anyway, put `INOINK_RESTART_NICKEL=1` in
-`.adds/inoink/data/config.sh`.
+Quit returns to the Kobo interface in a few seconds, on every model, with or without the Wi-Fi.
 
-The Wi-Fi setting (Main menu > Settings > Sync without Wi-Fi) decides whether InoInk touches the
-chip on its own. With **Wait for Wi-Fi** (the default) it never does: start with the Wi-Fi off
-and leave it off, and quitting is quick. With **Turn on Wi-Fi to sync**, the launch sync turns the
-Wi-Fi on whenever you are signed in, so on these models quitting always restarts the Kobo. If
-you want quick quits on a MediaTek Kobo, keep Wait for Wi-Fi and turn the Wi-Fi on with the top
-bar icon when you want to sync. See [INOINK-POWER.md](INOINK-POWER.md#wi-fi).
+On MediaTek Kobos (Libra Colour, Clara Colour, Clara BW, Elipsa 2E), restarting the Kobo interface
+while its Bluetooth service runs can crash the kernel as it reloads the Wi-Fi and Bluetooth drivers
+(koreader/koreader#12739); the device then reboots uncleanly and may show its setup screens. So when
+the Bluetooth service is running at quit (Bluetooth was on in the Kobo interface), InoInk reboots the
+Kobo cleanly instead, which takes about half a minute. Without Bluetooth, restarting the Kobo
+interface after InoInk used the Wi-Fi was clean on a Libra Colour (firmware 4.46.23852). If quitting
+ever reboots your Kobo uncleanly, put `export INOINK_REBOOT_ON_QUIT=1` in
+`.adds/inoink/data/config.sh` to always reboot on quit, and please open a Device report.
 
 ## Update
 

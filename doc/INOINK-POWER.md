@@ -132,10 +132,10 @@ counting again; a successful sync resets the count.
 
 ### MediaTek Kobos
 
-On MediaTek Kobos (Libra Colour, Clara Colour, Clara BW, Elipsa 2E), quitting after InoInk used
-the Wi-Fi chip restarts the Kobo instead of the Kobo interface (koreader/koreader#12739; see
-[INOINK-SETUP.md](INOINK-SETUP.md#quitting)). With "Turn on Wi-Fi to sync" and a signed-in
-account, the launch sync uses the chip, so quitting always restarts the Kobo.
+On MediaTek Kobos (Libra Colour, Clara Colour, Clara BW, Elipsa 2E), quitting returns to the Kobo
+interface directly whether or not InoInk used the Wi-Fi; only while the Kobo's Bluetooth service runs
+does it restart the Kobo instead (koreader/koreader#12739; see
+[INOINK-SETUP.md](INOINK-SETUP.md#quitting)).
 
 ## Storage writes
 
