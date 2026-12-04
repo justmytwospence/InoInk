@@ -257,7 +257,7 @@ More detail, including security notes and everyday use: [doc/INOINK-SETUP.md](do
 - **Quitting:** on MediaTek models (Libra Colour, Clara Colour, Clara BW, Elipsa 2E), quitting after the Wi-Fi was used restarts the Kobo (about half a minute), because restarting
   only the Kobo interface can then crash it. With the Wi-Fi off from start to quit, it returns to
   the Kobo interface directly (so not with Turn on Wi-Fi to sync, which uses the Wi-Fi at launch). The menu says which: Quit, or Quit (the Kobo restarts). See
-  [doc/INOINK-SETUP.md](doc/INOINK-SETUP.md#quitting).
+  [doc/INOINK-SETUP.md](doc/INOINK-SETUP.md#quitting). To start InoInk again without leaving it, use ≡ > Restart InoInk: the Kobo interface stays stopped, the Kobo does not reboot, and a waiting update is installed.
 
 ## Build from source
 

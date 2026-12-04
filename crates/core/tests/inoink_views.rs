@@ -1434,6 +1434,23 @@ fn wifi_policy_radios(e: &Env) -> Vec<(String, bool)> {
 }
 
 #[test]
+fn restart_is_offered_only_when_the_launcher_can_relaunch() {
+    let commands = |e: &Env| -> Vec<(String, EntryId)> {
+        plato_core::view::inoink::manage::main_menu_entries(&e.context).into_iter().filter_map(|k| match k {
+            EntryKind::Command(l, id) => Some((l, id)),
+            _ => None,
+        }).collect()
+    };
+    let mut e = env();
+    assert!(!commands(&e).iter().any(|(_, id)| *id == EntryId::Restart), "not in the emulator");
+    e.context.can_restart = true;
+    let c = commands(&e);
+    let n = c.len();
+    assert_eq!(c[n - 2], ("Restart InoInk".to_string(), EntryId::Restart), "just before Quit");
+    assert_eq!(c[n - 1].1, EntryId::Quit);
+}
+
+#[test]
 fn wifi_policy_defaults_to_wait_and_is_saved() {
     use inoink::runtime::{SyncStatus, WifiPolicy};
     let mut e = env();

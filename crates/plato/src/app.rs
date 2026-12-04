@@ -239,22 +239,22 @@ fn mediatek() -> bool {
 
 /// Tells the launcher InoInk never turned the Wi-Fi on. On MediaTek Kobos restarting the Kobo
 /// interface after the Wi-Fi chip was used can crash the kernel (koreader/koreader#12739), so the
-/// launcher reboots instead, unless this marker says the chip was never touched.
+/// launcher reboots instead, unless this marker says the chip was never touched. Also called
+/// on Restart.
 fn quit_marker(context: &Context) {
     if !context.wifi_used {
         File::create("/tmp/inoink-nickel").ok();
     }
 }
 
-/// Confirms Quit at once with a full-screen message, after leaving every view so open articles
+/// Confirms Quit or Restart at once with a full-screen message, after leaving every view so open articles
 /// save their position.
-fn show_quit_screen(view: &mut dyn View, history: &mut Vec<HistoryItem>, updating: &mut Vec<UpdateData>, context: &mut Context) {
+fn show_quit_screen(view: &mut dyn View, history: &mut Vec<HistoryItem>, updating: &mut Vec<UpdateData>, context: &mut Context, text: &str) {
     let (tx, _rx) = mpsc::channel();
     view.handle_event(&Event::Back, &tx, &mut VecDeque::new(), &mut RenderQueue::new(), context);
     while let Some(mut item) = history.pop() {
         item.view.handle_event(&Event::Back, &tx, &mut VecDeque::new(), &mut RenderQueue::new(), context);
     }
-    let text = if mediatek() && context.wifi_used { "Restarting the Kobo" } else { "Closing InoInk" };
     let interm = Intermission::with_text(context.fb.rect(), text.to_string());
     wait_for_all(updating, context);
     interm.render(context.fb.as_mut(), *interm.rect(), &mut context.fonts);
@@ -332,6 +332,7 @@ fn switch_wifi(enable: bool, context: &mut Context, tx: &Sender<Event>) {
 #[derive(PartialEq)]
 enum ExitStatus {
     Quit,
+    Restart,
     Reboot,
     PowerOff,
 }
@@ -429,6 +430,12 @@ pub fn run() -> Result<(), Error> {
     context.fb.set_inverted(context.settings.inverted);
 
     // Start with the Wi-Fi state the Kobo had (the launcher reads it); the top-bar icon toggles it.
+    // The launcher can relaunch InoInk (Main menu > Restart InoInk).
+    context.can_restart = true;
+    // After a restart: an earlier run of this session used the Wi-Fi chip (see the launcher).
+    if env::var("INOINK_WIFI_USED").as_deref() == Ok("1") {
+        context.wifi_used = true;
+    }
     let wifi = env::var("INOINK_WIFI").ok().map(|v| v.trim() == "1").unwrap_or(context.settings.wifi);
     eprintln!("wifi: starting {}", if wifi { "on" } else { "off" });
     context.settings.wifi = wifi;
@@ -1308,7 +1315,14 @@ pub fn run() -> Result<(), Error> {
             },
             Event::Select(EntryId::Quit) => {
                 quit_marker(&context);
-                show_quit_screen(view.as_mut(), &mut history, &mut updating, &mut context);
+                let text = if mediatek() && context.wifi_used { "Restarting the Kobo" } else { "Closing InoInk" };
+                show_quit_screen(view.as_mut(), &mut history, &mut updating, &mut context, text);
+                break;
+            },
+            Event::Select(EntryId::Restart) => {
+                quit_marker(&context);
+                show_quit_screen(view.as_mut(), &mut history, &mut updating, &mut context, "Restarting InoInk");
+                exit_status = ExitStatus::Restart;
                 break;
             },
             Event::MightSuspend if context.settings.auto_suspend > 0.0 => {
@@ -1379,6 +1393,9 @@ pub fn run() -> Result<(), Error> {
     match exit_status {
         ExitStatus::Reboot => {
             File::create("/tmp/reboot").ok();
+        },
+        ExitStatus::Restart => {
+            File::create("/tmp/inoink-restart").ok();
         },
         ExitStatus::PowerOff => {
             File::create("/tmp/power_off").ok();
