@@ -27,8 +27,6 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 	mkdir "$LOCK" || exit 1
 fi
 echo $$ > "$LOCK/pid"
-# Left by the app when the Wi-Fi was never used; one from an earlier run never counts.
-rm -f /tmp/inoink-nickel
 
 # Restore the Kobo interface exactly once, however we leave.
 RESTORED=0
@@ -43,18 +41,17 @@ restore() {
 	elif [ -e /tmp/power_off ] ; then
 		sync
 		poweroff -f
-	elif [ "$PLATFORM" = "mt8113t-ntx" ] && [ -z "$INOINK_RESTART_NICKEL" ] && ! { [ -e /tmp/inoink-nickel ] && [ "$INOINK_WIFI" = 0 ]; } ; then
-		# MediaTek Kobos (Libra Colour, Clara Colour/BW): restarting Nickel after another app
-		# has used the Wi-Fi or Bluetooth chip can crash the kernel while Nickel reloads the
-		# chip's drivers (koreader/koreader#12739). The device then reboots uncleanly and may
-		# come up in the setup screens. A clean reboot is the safe way back, unless the Wi-Fi
-		# stayed off for the whole session (off at launch, and the app leaves /tmp/inoink-nickel).
-		echo "--- $(date) rebooting into the Kobo interface (MediaTek)" >> "$INOINK_DATA/inoink.log"
+	elif [ "$PLATFORM" = "mt8113t-ntx" ] && { [ -n "${INOINK_REBOOT_ON_QUIT:-}" ] || pidof btservice > /dev/null 2>&1; } ; then
+		# MediaTek Kobos (Libra Colour, Clara Colour/BW): restarting Nickel while the Kobo's
+		# Bluetooth service runs can crash the kernel as Nickel reloads the Wi-Fi/Bluetooth
+		# drivers (koreader/koreader#12739); the device then reboots uncleanly and may come up
+		# in the setup screens. A clean reboot is the safe way back then. Without Bluetooth,
+		# restarting Nickel after InoInk used the Wi-Fi was clean on a Libra Colour (4.46).
+		# INOINK_REBOOT_ON_QUIT=1 in data/config.sh always reboots.
+		echo "--- $(date) rebooting into the Kobo interface (MediaTek, ${INOINK_REBOOT_ON_QUIT:+forced}${INOINK_REBOOT_ON_QUIT:-Bluetooth on})" >> "$INOINK_DATA/inoink.log"
 		sync
 		reboot
 	else
-		[ -e /tmp/inoink-nickel ] && echo "--- $(date) restarting Nickel directly (Wi-Fi unused)" >> "$INOINK_DATA/inoink.log"
-		rm -f /tmp/inoink-nickel
 		REL_DIR=$(pwd)
 		cd / && "$REL_DIR/nickel.sh" &
 	fi
