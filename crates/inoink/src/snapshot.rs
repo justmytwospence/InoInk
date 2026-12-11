@@ -220,6 +220,7 @@ pub fn download(
             after: None,
             visit_start_usec: 0,
             progress: Default::default(),
+            kind: Default::default(),
         };
         let ids = engine.store.query_ids(&query, MAX_ARTICLES)?;
         if engine.store.count_articles(&query)? != ids.len() {

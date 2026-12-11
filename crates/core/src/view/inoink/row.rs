@@ -1,8 +1,9 @@
 //! One line of the article list. Each mark has one meaning: a bar on the left edge for a new
 //! headline (unread, not seen before this visit), a bold title for unread, a bookmark ribbon at
 //! the right (filled when saved for later, an outline otherwise; tapping it saves or unsaves),
-//! reading progress on a saved article's meta line ("Finished", "40% \u{b7} 6 min left"),
-//! a dot beside the meta line for offline, and in selection mode a check box.
+//! on a started saved article its progress at the right of the meta line ("Resume (6 min left)",
+//! "Finished"; "52% read" in the Archive), a dot beside the meta line for offline, and in
+//! selection mode a check box.
 
 use crate::chrono::{DateTime, Datelike, Local, TimeZone};
 use crate::color::{BLACK, GRAY03, TEXT_INVERTED_HARD, TEXT_NORMAL, WHITE};
@@ -27,6 +28,24 @@ pub struct ArticleRow {
     mode: RowMode,
     /// Ticked (selection mode only).
     selected: bool,
+    look: RowLook,
+}
+
+/// Settings that change how a row looks.
+#[derive(Clone, Debug)]
+pub struct RowLook {
+    /// Show reading progress on saved items.
+    pub progress: bool,
+    /// strftime format of the clock, for "Saved 2:24 PM".
+    pub time_format: String,
+    /// The list is Read later or the Archive: the meta line says when the item was saved.
+    pub saved_list: bool,
+}
+
+impl Default for RowLook {
+    fn default() -> RowLook {
+        RowLook { progress: true, time_format: crate::settings::TWELVE_HOUR.to_string(), saved_list: false }
+    }
 }
 
 /// What a tap and a hold on a row do.
@@ -46,8 +65,8 @@ impl ArticleRow {
         p.x >= self.rect.max.x - scale_by_dpi(SAVE_ZONE, CURRENT_DEVICE.dpi) as i32
     }
 
-    pub fn new(rect: Rectangle, item: ArticleSummary, index: usize, mode: RowMode, selected: bool) -> ArticleRow {
-        ArticleRow { id: ID_FEEDER.next(), rect, children: Vec::new(), item, index, active: false, mode, selected }
+    pub fn new(rect: Rectangle, item: ArticleSummary, index: usize, mode: RowMode, selected: bool, look: RowLook) -> ArticleRow {
+        ArticleRow { id: ID_FEEDER.next(), rect, children: Vec::new(), item, index, active: false, mode, selected, look }
     }
 
     pub fn is_selected(&self) -> bool {
@@ -108,9 +127,54 @@ pub fn relative_date<Tz: TimeZone>(published: i64, now: &DateTime<Tz>) -> String
     }
 }
 
+/// The date group a saved item falls under in Read later: "Today", "Yesterday", "Earlier this
+/// week", then the month ("November", "November 2025").
+pub fn saved_group<Tz: TimeZone>(saved_at: i64, now: &DateTime<Tz>) -> String {
+    if saved_at <= 0 {
+        return "Earlier".to_string();
+    }
+    let Some(then) = now.timezone().timestamp_opt(saved_at, 0).single() else { return "Earlier".to_string() };
+    // A clock behind the server's: what sorts first is today.
+    if then.date_naive() >= now.date_naive() {
+        return "Today".to_string();
+    }
+    if now.date_naive().pred_opt() == Some(then.date_naive()) {
+        return "Yesterday".to_string();
+    }
+    if then.date_naive().iso_week() == now.date_naive().iso_week() {
+        return "Earlier this week".to_string();
+    }
+    let month = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][then.month0() as usize];
+    if then.year() == now.year() {
+        month.to_string()
+    } else {
+        format!("{} {}", month, then.year())
+    }
+}
+
+/// When an item was saved: the time today ("2:24 PM"), else "Aug 4" or "Aug 4, 2025"; empty when unknown.
+pub fn saved_when<Tz: TimeZone>(saved_at: i64, now: &DateTime<Tz>, time_format: &str) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    if saved_at <= 0 {
+        return String::new();
+    }
+    let Some(then) = now.timezone().timestamp_opt(saved_at, 0).single() else { return String::new() };
+    if then.date_naive() == now.date_naive() {
+        return then.format(time_format).to_string();
+    }
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][then.month0() as usize];
+    if then.year() == now.year() {
+        format!("{} {}", month, then.day())
+    } else {
+        format!("{} {}, {}", month, then.day(), then.year())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::relative_date;
+    use super::{relative_date, saved_group, saved_when};
     use chrono::{FixedOffset, TimeZone};
 
     #[test]
@@ -126,6 +190,33 @@ mod tests {
         assert_eq!(relative_date(at(2026, 10, 1, 12), &now), "Oct 1");
         assert_eq!(relative_date(at(2025, 3, 4, 12), &now), "Mar 4, 2025");
         assert_eq!(relative_date(0, &now), "");
+    }
+
+    #[test]
+    fn saved_groups_read_naturally() {
+        let tz = FixedOffset::east_opt(0).unwrap();
+        // Wednesday 2026-11-11.
+        let now = tz.with_ymd_and_hms(2026, 11, 11, 12, 0, 0).unwrap();
+        let at = |y, m, d| tz.with_ymd_and_hms(y, m, d, 9, 0, 0).unwrap().timestamp();
+        assert_eq!(saved_group(at(2026, 11, 11), &now), "Today");
+        assert_eq!(saved_group(at(2026, 11, 10), &now), "Yesterday");
+        assert_eq!(saved_group(at(2026, 11, 9), &now), "Earlier this week");
+        assert_eq!(saved_group(at(2026, 11, 1), &now), "November");
+        assert_eq!(saved_group(at(2026, 10, 20), &now), "October");
+        assert_eq!(saved_group(at(2025, 11, 3), &now), "November 2025");
+        assert_eq!(saved_group(0, &now), "Earlier");
+        assert_eq!(saved_group(at(2026, 11, 13), &now), "Today", "a clock behind the server's");
+    }
+
+    #[test]
+    fn saved_times_read_naturally() {
+        let tz = FixedOffset::east_opt(0).unwrap();
+        let now = tz.with_ymd_and_hms(2026, 11, 11, 15, 0, 0).unwrap();
+        let at = |y, m, d, h| tz.with_ymd_and_hms(y, m, d, h, 24, 0).unwrap().timestamp();
+        assert_eq!(saved_when(at(2026, 11, 11, 14), &now, "%-I:%M %p"), "2:24 PM");
+        assert_eq!(saved_when(at(2026, 8, 4, 9), &now, "%-I:%M %p"), "Aug 4");
+        assert_eq!(saved_when(at(2025, 8, 4, 9), &now, "%-I:%M %p"), "Aug 4, 2025");
+        assert_eq!(saved_when(0, &now, "%-I:%M %p"), "");
     }
 }
 
@@ -259,25 +350,48 @@ impl View for ArticleRow {
             }
         }
 
-        // Meta line: source, relative date, reading time, offline mark.
+        // Meta line: source, length and date (saved lists: length and when saved), the progress at
+        // the right, then the offline mark.
         let mb = top + n * tlh + gap + masc;
         let has_mark = !matches!(self.item.download, DownloadState::Failed | DownloadState::NotDownloaded);
         let ow = if has_mark { 2 * col_half + padding / 2 } else { 0 };
+        let now = Local::now();
+        let date_part = if self.look.saved_list && self.item.starred {
+            let when = saved_when(self.item.saved_at, &now, &self.look.time_format);
+            if when.is_empty() { String::new() } else { format!("Saved {when}") }
+        } else {
+            relative_date(self.item.published, &now)
+        };
+        let length = self.item.length_label().unwrap_or_default();
+        let saved_row = self.look.saved_list && (self.item.starred || self.item.archived);
         let mut rest = String::new();
-        for part in [relative_date(self.item.published, &Local::now()), self.item.progress_label().or_else(|| self.item.length_label()).unwrap_or_default()] {
+        let parts = if saved_row { [length, date_part] } else { [date_part, length] };
+        for part in parts {
             if !part.is_empty() {
                 rest.push_str(" \u{b7} ");
                 rest.push_str(&part);
             }
         }
+        let progress = if self.look.progress { self.item.progress_text() } else { None };
+        let progress_gap = padding / 2;
         {
             let font = font_from_style(fonts, &LIST_META, dpi);
-            let rest_plan = font.plan(&rest, None, None);
-            let src_w = (full_w - ow - rest_plan.width).max(full_w / 3);
+            let progress_plan = progress.as_ref().map(|t| font.plan(t, None, None));
+            let progress_w = progress_plan.as_ref().map(|p| p.width).unwrap_or(0);
+            let reserved = ow + if progress_w > 0 { progress_w + progress_gap } else { 0 };
+            let rest_w = font.plan(&rest, None, None).width;
+            let src_w = (full_w - reserved - rest_w).max(full_w / 4);
             let src_plan = font.plan(&self.item.source, Some(src_w), None);
             let sw = src_plan.width;
+            // Never run under the progress text: the rest is cut to what is left.
+            let rest_plan = font.plan(&rest, Some((full_w - reserved - sw).max(1)), None);
             font.render(fb, sub, &src_plan, Point::new(start_x, mb));
             font.render(fb, sub, &rest_plan, Point::new(start_x + sw, mb));
+            if let Some(plan) = &progress_plan {
+                let right = if has_mark { col_x - col_half - padding / 2 } else { self.rect.max.x - padding };
+                let fg = if self.item.finished { sub } else { fg };
+                font.render(fb, fg, plan, Point::new(right - plan.width, mb));
+            }
         }
         if has_mark {
             let thickness = scale_by_dpi(1.5, dpi) as i32;

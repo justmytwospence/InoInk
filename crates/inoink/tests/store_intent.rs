@@ -370,6 +370,39 @@ fn bulk_actions_can_be_undone_once() {
 }
 
 #[test]
+fn bulk_archive_and_undo_restore_read_later() {
+    let mut s = store();
+    s.upsert_article(&rec(1, 1, &[STARRED]), 0).unwrap();
+    s.upsert_article(&rec(2, 2, &[STARRED]), 0).unwrap();
+    let sel = s.freeze_ids(&[id(1), id(2)]).unwrap();
+    assert_eq!(s.apply_bulk(&sel, BulkAction::Archive).unwrap(), 2);
+    for n in [1, 2] {
+        assert!(s.effective(id(n), &Membership::Archived).unwrap());
+        assert!(!s.effective(id(n), &Membership::Starred).unwrap());
+    }
+    s.undo_bulk(sel.id).unwrap();
+    for n in [1, 2] {
+        assert!(!s.effective(id(n), &Membership::Archived).unwrap());
+        assert!(s.effective(id(n), &Membership::Starred).unwrap());
+    }
+}
+
+#[test]
+fn bulk_save_on_archived_rows_undoes_back_to_the_archive() {
+    let mut s = store();
+    s.upsert_article(&rec(1, 1, &[]), 0).unwrap();
+    s.apply_intent(id(1), &Membership::Starred, true).unwrap();
+    s.archive(id(1)).unwrap();
+    let sel = s.freeze_ids(&[id(1)]).unwrap();
+    s.apply_bulk(&sel, BulkAction::Star).unwrap();
+    assert!(s.effective(id(1), &Membership::Starred).unwrap());
+    assert!(!s.effective(id(1), &Membership::Archived).unwrap());
+    s.undo_bulk(sel.id).unwrap();
+    assert!(s.effective(id(1), &Membership::Archived).unwrap());
+    assert!(!s.effective(id(1), &Membership::Starred).unwrap());
+}
+
+#[test]
 fn stale_snapshot_cannot_clobber_acknowledged_write() {
     let mut s = store();
     s.upsert_article(&rec(1, 10, &[STARRED]), 0).unwrap();
@@ -710,8 +743,8 @@ fn order(s: &Store, group: ArticleGroup, sort: ArticleSort, limit: usize) -> Vec
 #[test]
 fn sorts_and_groups_order_and_page_consistently() {
     let s = sorted_store();
-    for g in ArticleGroup::ALL {
-        for so in ArticleSort::ALL {
+    for g in ArticleGroup::FEEDS {
+        for so in ArticleSort::FEEDS {
             let full = order(&s, g, so, 100);
             let paged = order(&s, g, so, 2);
             assert_eq!(full, paged, "paging differs for {g:?} {so:?}");
@@ -999,7 +1032,12 @@ fn progress_filter_and_saved_sort() {
         saved(s, f, ArticleSort::Saved).iter().map(|a| a.id.0).collect()
     }
     assert_eq!(ids(&s, ProgressFilter::All), vec![1, 2, 3, 4], "newest saved first, unknown last");
-    assert_eq!(ids(&s, ProgressFilter::NotStarted), vec![1]);
+    assert_eq!(
+        saved(&s, ProgressFilter::All, ArticleSort::Oldest).iter().map(|a| a.id.0).collect::<Vec<_>>(),
+        vec![4, 3, 2, 1],
+        "oldest saved first, unknown first"
+    );
+    assert_eq!(ids(&s, ProgressFilter::Unfinished), vec![1, 2], "the Archive's chip, here on the same data");
     assert_eq!(ids(&s, ProgressFilter::InProgress), vec![2]);
     assert_eq!(ids(&s, ProgressFilter::Finished), vec![3, 4]);
     let q = ArticleQuery { collection: Some(Collection::Starred), progress: ProgressFilter::Finished, ..Default::default() };
@@ -1014,6 +1052,74 @@ fn progress_filter_and_saved_sort() {
     let listed = std::collections::BTreeSet::from([id(3)]);
     assert_eq!(s.reset_saved_progress_except(&listed).unwrap(), 1);
     assert_eq!(ids(&s, ProgressFilter::InProgress), Vec::<u64>::new());
+}
+
+fn kinded_rec(id: u64, saved_at: i64, kind: Option<SavedKind>, percent: u8, finished: bool) -> ArticleRecord {
+    ArticleRecord {
+        saved_at: Some(saved_at),
+        saved_progress: kind.map(|kind| SavedProgress { kind, length_secs: Some(600), percent, finished }),
+        ..rec(id, 10, &[STARRED])
+    }
+}
+
+#[test]
+fn kind_filter_counts_unknown_as_articles() {
+    let mut s = store();
+    s.upsert_article(&kinded_rec(1, 300, Some(SavedKind::Podcast), 0, false), 0).unwrap();
+    s.upsert_article(&kinded_rec(2, 200, Some(SavedKind::Video), 0, false), 0).unwrap();
+    s.upsert_article(&kinded_rec(3, 100, None, 0, false), 0).unwrap();
+    let count = |kind| s.count_articles(&ArticleQuery { collection: Some(Collection::Starred), kind, ..Default::default() }).unwrap();
+    assert_eq!((count(KindFilter::Podcasts), count(KindFilter::Videos), count(KindFilter::Articles), count(KindFilter::All)), (1, 1, 1, 3));
+    let q = ArticleQuery { collection: Some(Collection::Starred), kind: KindFilter::Articles, limit: 10, ..Default::default() };
+    assert_eq!(s.query_articles(&q).unwrap().items.iter().map(|a| a.id.0).collect::<Vec<_>>(), vec![3]);
+}
+
+#[test]
+fn most_progress_first_puts_unfinished_first() {
+    let mut s = store();
+    s.upsert_article(&kinded_rec(1, 400, Some(SavedKind::Article), 30, false), 0).unwrap();
+    s.upsert_article(&kinded_rec(2, 300, Some(SavedKind::Article), 80, false), 0).unwrap();
+    s.upsert_article(&kinded_rec(3, 200, Some(SavedKind::Article), 100, true), 0).unwrap();
+    s.upsert_article(&kinded_rec(4, 100, None, 0, false), 0).unwrap();
+    let q = ArticleQuery { collection: Some(Collection::Starred), sort: ArticleSort::Progress, limit: 10, ..Default::default() };
+    let ids = |q: &ArticleQuery| s.query_articles(q).unwrap().items.iter().map(|a| a.id.0).collect::<Vec<_>>();
+    assert_eq!(ids(&q), vec![2, 1, 4, 3]);
+    let q2 = ArticleQuery { limit: 2, ..q.clone() };
+    let p1 = s.query_articles(&q2).unwrap();
+    let p2 = s.query_articles(&ArticleQuery { after: p1.next.clone(), ..q2 }).unwrap();
+    let paged: Vec<u64> = p1.items.iter().chain(p2.items.iter()).map(|a| a.id.0).collect();
+    assert_eq!(paged, vec![2, 1, 4, 3]);
+}
+
+#[test]
+fn least_time_left_first_uses_words_or_play_length() {
+    let mut s = store();
+    // 2300 words at 30% read: 7 min left. A 52 min podcast at 90%: about 5 min left.
+    let mut a = kinded_rec(1, 400, Some(SavedKind::Article), 30, false);
+    a.summary_html = format!("<p>{}</p>", "word ".repeat(2300));
+    s.upsert_article(&a, 0).unwrap();
+    let mut p = kinded_rec(2, 300, Some(SavedKind::Podcast), 90, false);
+    p.saved_progress.as_mut().unwrap().length_secs = Some(3120);
+    s.upsert_article(&p, 0).unwrap();
+    s.upsert_article(&kinded_rec(3, 200, Some(SavedKind::Article), 100, true), 0).unwrap();
+    let mut long = kinded_rec(4, 100, None, 0, false);
+    long.summary_html = format!("<p>{}</p>", "word ".repeat(9200));
+    s.upsert_article(&long, 0).unwrap();
+    let q = ArticleQuery { collection: Some(Collection::Starred), sort: ArticleSort::TimeLeft, limit: 10, ..Default::default() };
+    let page = s.query_articles(&q).unwrap();
+    assert_eq!(page.items.iter().map(|a| a.id.0).collect::<Vec<_>>(), vec![2, 1, 4, 3], "finished last");
+    let q2 = ArticleQuery { limit: 1, ..q };
+    let mut paged = Vec::new();
+    let mut after = None;
+    loop {
+        let p = s.query_articles(&ArticleQuery { after: after.clone(), ..q2.clone() }).unwrap();
+        paged.extend(p.items.iter().map(|a| a.id.0));
+        match p.next {
+            Some(c) => after = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(paged, vec![2, 1, 4, 3]);
 }
 
 #[test]

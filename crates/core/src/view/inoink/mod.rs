@@ -5,6 +5,7 @@ pub mod actions;
 pub mod article_bar;
 pub mod article_end;
 pub mod categories;
+pub mod chips;
 pub mod details;
 pub mod group_header;
 pub mod highlight_mark;

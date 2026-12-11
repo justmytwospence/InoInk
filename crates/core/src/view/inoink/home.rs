@@ -16,11 +16,13 @@ use crate::view::icon::Icon;
 use crate::view::button::Button;
 use crate::view::inoink::actions::{apply_article_action, apply_bulk_action, undo_done, ArticleAction, InoInkEntry, SelectPreset};
 use crate::view::inoink::categories::{category_items, CategoryItem, CategoryRow};
+use crate::view::inoink::chips::{Chip, ChipRow};
 use crate::view::inoink::group_header::GroupHeader;
 use crate::view::inoink::manage;
 use crate::view::inoink::navigation_footer::FooterSlots;
 use crate::view::inoink::page_progress::PageProgress;
-use crate::view::inoink::row::{ArticleRow, RowMode};
+use crate::view::inoink::row::{saved_group, ArticleRow, RowLook, RowMode};
+use crate::chrono::{DateTime, Local};
 use crate::view::inoink::state::{ReadingQueue, Tab};
 use crate::view::inoink::tab_bar::{TabBar, TABS as TAB_ORDER};
 use std::collections::BTreeSet;
@@ -45,6 +47,9 @@ enum Slot {
     /// The "Mark N read" card at the end of an unread list.
     End,
 }
+
+/// Units (half rows) the "End of unread articles" card takes: its button is a full row high.
+const END_UNITS: usize = 3;
 
 /// Selection mode's state.
 struct Selecting {
@@ -313,10 +318,10 @@ impl InoInkHome {
 
     fn query(&self, context: &Context, after: Option<Cursor>, limit: usize) -> ArticleQuery {
         if let Some(text) = &self.search {
-            return ArticleQuery { collection: None, unread_only: false, search: Some(text.clone()), limit, after, group: ArticleGroup::None, sort: ArticleSort::Newest, visit_start_usec: self.visit_start, progress: ProgressFilter::All };
+            return ArticleQuery { collection: None, unread_only: false, search: Some(text.clone()), limit, after, group: ArticleGroup::None, sort: ArticleSort::Newest, visit_start_usec: self.visit_start, progress: ProgressFilter::All, kind: KindFilter::All };
         }
         let o = Self::effective_options(context);
-        ArticleQuery { collection: Some(context.inoink.collection.clone()), unread_only: o.unread_only, search: None, limit, after, group: o.group, sort: o.sort, visit_start_usec: self.visit_start, progress: o.progress }
+        ArticleQuery { collection: Some(context.inoink.collection.clone()), unread_only: o.unread_only, search: None, limit, after, group: o.group, sort: o.sort, visit_start_usec: self.visit_start, progress: o.progress, kind: o.kind }
     }
 
     /// The current visit's key: what the list shows.
@@ -333,6 +338,63 @@ impl InoInkHome {
     /// The articles selected, in id order, or `None` outside selection mode.
     pub fn selected_articles(&self) -> Option<Vec<ArticleId>> {
         self.selecting.as_ref().map(|s| s.ids.iter().copied().collect())
+    }
+
+    /// The chip row shows (Read later and the Archive, not while searching or picking).
+    fn chips_apply(&self, context: &Context) -> bool {
+        // Hidden while selecting: a filter change would drop the selection.
+        self.search.is_none() && self.selecting.is_none() && !self.showing_categories(context) && matches!(context.inoink.collection, Collection::Starred | Collection::Archived)
+    }
+
+    /// The top bar's mark-all-read button archives Read later instead.
+    fn archive_all_applies(&self, context: &Context) -> bool {
+        self.search.is_none() && !self.showing_categories(context) && context.inoink.collection == Collection::Starred
+    }
+
+    /// How many articles Archive all would move: the Read later list as the chips filter it.
+    fn archive_all_count(&self, context: &Context) -> usize {
+        context.inoink.store().and_then(|s| s.count_articles(&self.query(context, None, 0)).ok()).unwrap_or(0)
+    }
+
+    /// The chips of the current saved list, with the counts the other choices leave.
+    fn chip_specs(&self, context: &Context) -> Vec<Chip> {
+        let o = Self::effective_options(context);
+        let collection = context.inoink.collection.clone();
+        let count = |progress: ProgressFilter, kind: KindFilter| {
+            context.inoink.store().and_then(|s| s.count_articles(&ArticleQuery { collection: Some(collection.clone()), progress, kind, ..Default::default() }).ok()).unwrap_or(0)
+        };
+        let read_later = collection == Collection::Starred;
+        let statuses: &[ProgressFilter] = if read_later { &ProgressFilter::READ_LATER } else { &ProgressFilter::ARCHIVE };
+        let mut chips: Vec<Chip> = statuses
+            .iter()
+            .map(|&p| {
+                let active = o.progress == p;
+                // Tapping the active chip turns it off.
+                let target = if active && p != ProgressFilter::All { ProgressFilter::All } else { p };
+                Chip { label: p.label().to_string(), count: Some(count(p, o.kind)), active, entry: InoInkEntry::ProgressFilter(target), group_start: false }
+            })
+            .collect();
+        if read_later {
+            for (i, k) in KindFilter::CHIPS.into_iter().enumerate() {
+                let active = o.kind == k;
+                chips.push(Chip {
+                    label: k.label().to_string(),
+                    count: Some(count(o.progress, k)),
+                    active,
+                    entry: InoInkEntry::KindFilter(if active { KindFilter::All } else { k }),
+                    group_start: i == 0,
+                });
+            }
+        }
+        chips
+    }
+
+    /// The header an item falls under: the grouping's own, or its date saved.
+    fn group_header(g: ArticleGroup, item: &ArticleSummary, now: &DateTime<Local>) -> Option<String> {
+        match g {
+            ArticleGroup::Date => Some(saved_group(item.saved_at, now)),
+            other => other.header(item),
+        }
     }
 
     /// The filter, group and sort actually applied to the current list.
@@ -402,6 +464,7 @@ impl InoInkHome {
         let opts = Self::effective_options(context);
         let applies = self.end_card_applies(context);
         let units = 2 * self.rows;
+        let chips = self.chips_apply(context);
         if self.end_only {
             self.end_count = self.count_unmarked(context);
             if self.end_count == 0 || !applies {
@@ -438,10 +501,15 @@ impl InoInkHome {
         // Plan the page: headers cost one unit, articles two; a page has two units per row.
         let mut layout = Vec::new();
         let mut used = 0;
+        if chips {
+            // The chip row, at the bottom of the list (rebuild_list), takes one unit.
+            used = 1;
+        }
         let mut placed = 0;
+        let now = Local::now();
         let mut last_header: Option<String> = None;
         for (i, item) in items.iter().enumerate() {
-            let h = opts.group.header(item).filter(|_| self.search.is_none());
+            let h = Self::group_header(opts.group, item, &now).filter(|_| self.search.is_none());
             let needs_header = h.is_some() && h != last_header;
             let cost = 2 + needs_header as usize;
             if used + cost > units && placed > 0 {
@@ -467,7 +535,7 @@ impl InoInkHome {
         if next.is_none() && applies {
             self.end_count = self.count_unmarked(context);
             if self.end_count > 0 {
-                if used + 2 <= units {
+                if used + END_UNITS <= units {
                     layout.push(Slot::End);
                 } else {
                     self.next_is_end = true;
@@ -492,7 +560,7 @@ impl InoInkHome {
 
     /// How many pages the whole current list takes, laid out as `load_articles` lays out one
     /// page: a header costs one unit, an article two, a page has `2 * rows` units and holds at most `rows` articles; an unread list ends with a
-    /// card that needs two units. Keep this in step with `load_articles`.
+    /// card that needs `END_UNITS`. Keep this in step with `load_articles`.
     fn count_article_pages(&self, context: &Context) -> usize {
         let Some(store) = context.inoink.store() else { return 1 };
         let opts = Self::effective_options(context);
@@ -500,11 +568,13 @@ impl InoInkHome {
         let q = ArticleQuery { limit: 0, after: None, ..self.query(context, None, 0) };
         let n = store.count_articles(&q).unwrap_or(0);
         let mut headers: Vec<Option<String>> = Vec::new();
+        let now = Local::now();
+        let chips = self.chips_apply(context) as usize;
         if !(self.search.is_some() || opts.group == ArticleGroup::None) {
             let mut scan = ArticleQuery { limit: 500, ..q.clone() };
             while headers.len() < PAGE_SCAN_LIMIT {
                 let Ok(page) = store.query_articles(&scan) else { break };
-                headers.extend(page.items.iter().map(|i| opts.group.header(i)));
+                headers.extend(page.items.iter().map(|i| Self::group_header(opts.group, i, &now)));
                 match page.next {
                     Some(c) => scan.after = Some(c),
                     None => break,
@@ -515,7 +585,7 @@ impl InoInkHome {
         let (mut pages, mut i, mut used_last) = (0usize, 0usize, 0usize);
         while i < headers.len() {
             pages += 1;
-            let (mut used, mut placed) = (0usize, 0usize);
+            let (mut used, mut placed) = (chips, 0usize);
             let mut last: Option<String> = None;
             while i < headers.len() && placed < self.rows {
                 let h = &headers[i];
@@ -531,7 +601,7 @@ impl InoInkHome {
             }
             used_last = used;
         }
-        if pages > 0 && self.end_card_applies(context) && used_last + 2 > units {
+        if pages > 0 && self.end_card_applies(context) && used_last + END_UNITS > units {
             pages += 1;
         }
         pages.max(1)
@@ -623,7 +693,14 @@ impl InoInkHome {
             Tab::Saved => label("Read later", count(Collection::Starred, false)),
         };
         let current = &context.inoink.collection;
-        let active = if *current == tab.root() {
+        // While the picker is open, the active tab names the section (as Inoreader's sidebar
+        // does), so the default view is named once: as the picker's first entry.
+        let active = if self.showing_categories(context) {
+            match tab {
+                Tab::Feeds => "Feeds".to_string(),
+                Tab::Saved => "Saved".to_string(),
+            }
+        } else if *current == tab.root() {
             root_label(tab)
         } else {
             let name = shorten(&collection_title(context, current), 18);
@@ -632,6 +709,7 @@ impl InoInkHome {
                 Tab::Saved => name,
             }
         };
+        self.update_archive_icon(rq, context);
         let labels = TAB_ORDER.map(|t| if t == tab { format!("{active} \u{25be}") } else { root_label(t) });
         if let Some(tabs) = self.children[TABS].downcast_mut::<TabBar>() {
             tabs.update(context.inoink.tab, labels, rq);
@@ -653,15 +731,19 @@ impl InoInkHome {
                     return ("No folders yet".into(), "Folders appear after the first sync.".into());
                 }
                 match context.inoink.collection {
-                    Collection::Starred | Collection::Archived => match Self::effective_options(context).progress {
-                        ProgressFilter::InProgress => ("Nothing in progress".into(), String::new()),
-                        ProgressFilter::Finished => ("Nothing finished yet".into(), String::new()),
-                        ProgressFilter::NotStarted => ("Everything here is started".into(), String::new()),
-                        ProgressFilter::All if context.inoink.collection == Collection::Archived => {
-                            ("Nothing in the Archive".into(), "Archive an article you finished to keep it here.".into())
+                    Collection::Starred | Collection::Archived => {
+                        let o = Self::effective_options(context);
+                        match (o.progress, o.kind) {
+                            (ProgressFilter::InProgress, _) => ("Nothing in progress".into(), String::new()),
+                            (ProgressFilter::Finished, _) => ("Nothing finished yet".into(), String::new()),
+                            (ProgressFilter::Unfinished, _) => ("Nothing unfinished".into(), String::new()),
+                            (_, kind) if kind != KindFilter::All => (format!("No {} here", kind.label().to_lowercase()), String::new()),
+                            _ if context.inoink.collection == Collection::Archived => {
+                                ("Nothing in the Archive".into(), "Articles you archive will appear here and be kept forever.".into())
+                            }
+                            _ => ("Nothing in Read later".into(), "Tap a headline in the Newsfeed to save it here.".into()),
                         }
-                        ProgressFilter::All => ("Nothing in Read later".into(), "Tap a headline in the Newsfeed to save it here.".into()),
-                    },
+                    }
                     _ if Self::effective_options(context).unread_only => ("All caught up".into(), String::new()),
                     _ => ("Nothing here".into(), String::new()),
                 }
@@ -675,6 +757,9 @@ impl InoInkHome {
         let thickness = scale_by_dpi(THICKNESS_MEDIUM, dpi) as i32;
         let (small_thickness, big_thickness) = halves(thickness);
         let empty = self.empty_message(context);
+        let chips = !self.showing_cats && self.chips_apply(context);
+        let chip_specs = if chips { self.chip_specs(context) } else { Vec::new() };
+        let look = RowLook { progress: true, time_format: context.settings.time_format.clone(), saved_list: self.search.is_none() && matches!(context.inoink.collection, Collection::Starred | Collection::Archived) };
         let rows = self.rows;
         let items = self.items.clone();
         let cats = self.cat_items.clone();
@@ -685,15 +770,23 @@ impl InoInkHome {
         let list = self.children[LIST].downcast_mut::<List>().unwrap();
         list.children.clear();
         let rect = list.rect;
-        let total_units = 2 * rows as i32;
-        let unit_h = divide(rect.height() as i32, total_units);
+        let all_units = 2 * rows as i32;
+        let unit_h = divide(rect.height() as i32, all_units);
         let span = |from: i32, n: i32| -> i32 { unit_h[from as usize..(from + n) as usize].iter().sum() };
+        // The chip row sits at the bottom, within reach of the hand holding the reader.
+        let total_units = all_units - chips as i32;
+        let content_bottom = rect.max.y - if chips { unit_h[(all_units - 1) as usize] } else { 0 };
+        if chips {
+            list.children.push(Box::new(Filler::new(rect![rect.min.x, content_bottom - small_thickness, rect.max.x, content_bottom + big_thickness], SEPARATOR_NORMAL)));
+            list.children.push(Box::new(ChipRow::new(rect![rect.min.x, content_bottom + big_thickness, rect.max.x, rect.max.y], chip_specs.clone())));
+        }
         let mut y = rect.min.y;
         let mut unit = 0i32;
         for slot in &layout {
             let n = match slot {
                 Slot::Header(_) => 1,
-                Slot::Item(_) | Slot::Cat(_) | Slot::End => 2,
+                Slot::Item(_) | Slot::Cat(_) => 2,
+                Slot::End => END_UNITS as i32,
             };
             if unit + n > total_units {
                 break;
@@ -701,14 +794,14 @@ impl InoInkHome {
             let h = span(unit, n);
             let y_min = y + if y > rect.min.y { big_thickness } else { 0 };
             let last = unit + n >= total_units;
-            let y_max = y + h - if last { 0 } else { small_thickness };
+            let y_max = y + h - if last { if chips { small_thickness } else { 0 } } else { small_thickness };
             match slot {
                 Slot::Header(text) => {
                     // The header reaches the next row: nothing else paints the line between them.
                     list.children.push(Box::new(GroupHeader::new(rect![rect.min.x, y_min, rect.max.x, y_max + if last { 0 } else { thickness }], text.clone())));
                 }
                 Slot::Item(i) => {
-                    list.children.push(Box::new(ArticleRow::new(rect![rect.min.x, y_min, rect.max.x, y_max], items[*i].clone(), *i, row_mode, selected.contains(&items[*i].id))));
+                    list.children.push(Box::new(ArticleRow::new(rect![rect.min.x, y_min, rect.max.x, y_max], items[*i].clone(), *i, row_mode, selected.contains(&items[*i].id), look.clone())));
                     if !last {
                         list.children.push(Box::new(Filler::new(rect![rect.min.x, y_max, rect.max.x, y_max + thickness], SEPARATOR_NORMAL)));
                     }
@@ -724,12 +817,13 @@ impl InoInkHome {
                 Slot::End => {
                     let r = rect![rect.min.x, y_min, rect.max.x, y_max];
                     list.children.push(Box::new(Filler::new(r, WHITE)));
-                    let half = r.height() as i32 / 2;
-                    list.children.push(Box::new(Label::new(rect![r.min.x, r.min.y, r.max.x, r.min.y + half], "End of unread articles".to_string(), Align::Center)));
+                    // The message takes a third, the button (a full row high, easy to hit) the rest.
+                    let third = r.height() as i32 / 3;
+                    list.children.push(Box::new(Label::new(rect![r.min.x, r.min.y, r.max.x, r.min.y + third], "End of unread articles".to_string(), Align::Center)));
                     let w = r.width() as i32 / 3;
                     let cx = (r.min.x + r.max.x) / 2;
-                    let pad = half / 6;
-                    list.children.push(Box::new(Button::new(rect![cx - w, r.min.y + half + pad, cx + w, r.max.y - pad], Event::Select(EntryId::InoInk(InoInkEntry::MarkSeenRead)), format!("Mark {end_count} read"))));
+                    let pad = third / 4;
+                    list.children.push(Box::new(Button::new(rect![cx - w, r.min.y + third, cx + w, r.max.y - pad], Event::Select(EntryId::InoInk(InoInkEntry::MarkSeenRead)), format!("Mark {end_count} read"))));
                 }
             }
             y += h;
@@ -738,13 +832,13 @@ impl InoInkHome {
         if layout.is_empty() {
             let cy = rect.min.y + rect.height() as i32 / 3;
             let h = big_height;
-            list.children.push(Box::new(Filler::new(rect![rect.min.x, y, rect.max.x, rect.max.y], WHITE)));
+            list.children.push(Box::new(Filler::new(rect![rect.min.x, y, rect.max.x, content_bottom - if chips { small_thickness } else { 0 }], WHITE)));
             list.children.push(Box::new(Label::new(rect![rect.min.x, cy, rect.max.x, cy + h], empty.0, Align::Center)));
             if !empty.1.is_empty() {
                 list.children.push(Box::new(Label::new(rect![rect.min.x, cy + h, rect.max.x, cy + 2 * h], empty.1, Align::Center)));
             }
-        } else if y < rect.max.y {
-            list.children.push(Box::new(Filler::new(rect![rect.min.x, y, rect.max.x, rect.max.y], WHITE)));
+        } else if y < content_bottom {
+            list.children.push(Box::new(Filler::new(rect![rect.min.x, y, rect.max.x, content_bottom - if chips { small_thickness } else { 0 }], WHITE)));
         }
         rq.add(RenderData::new(list.id, list.rect, UpdateMode::Partial));
     }
@@ -763,21 +857,18 @@ impl InoInkHome {
         } else {
             String::new()
         };
-        let list_controls: Option<[(String, ViewId); 3]> = if self.search.is_some() || self.showing_cats {
+        let list_controls: Option<Vec<(String, ViewId)>> = if self.search.is_some() || self.showing_cats {
             None
         } else {
-            let shown = if matches!(context.inoink.collection, Collection::Starred | Collection::Archived) {
-                opts.progress.short()
-            } else if opts.unread_only {
-                "Unread"
+            let group = (format!("{} \u{25be}", opts.group.label()), ViewId::GroupMenu);
+            let sort = (format!("{} \u{25be}", opts.sort.short()), ViewId::SortMenu);
+            if matches!(context.inoink.collection, Collection::Starred | Collection::Archived) {
+                // The chips above the list are the filter.
+                Some(vec![group, sort])
             } else {
-                "All"
-            };
-            Some([
-                (format!("{shown} \u{25be}"), ViewId::FilterMenu),
-                (format!("{} \u{25be}", opts.group.label()), ViewId::GroupMenu),
-                (format!("{} \u{25be}", opts.sort.short()), ViewId::SortMenu),
-            ])
+                let shown = if opts.unread_only { "Unread" } else { "All" };
+                Some(vec![(format!("{shown} \u{25be}"), ViewId::FilterMenu), group, sort])
+            }
         };
         let dpi = CURRENT_DEVICE.dpi;
         // The list, then the page indicator in a band of its own, then the footer under its rule.
@@ -812,13 +903,29 @@ impl InoInkHome {
             let x0 = rect.min.x + side;
             let x1 = rect.max.x - side;
             // Selection mode: the actions across the footer, the selection menu last.
-            let actions: [(&str, Option<BulkAction>); 5] = [
-                ("Read", Some(BulkAction::MarkRead)),
-                ("Unread", Some(BulkAction::MarkUnread)),
-                ("Save", Some(BulkAction::Star)),
-                ("Unsave", Some(BulkAction::Unstar)),
-                ("Select \u{25be}", None),
-            ];
+            let select_menu = ("Select \u{25be}", None);
+            let actions: Vec<(&str, Option<BulkAction>)> = match (&context.inoink.collection, self.search.is_some()) {
+                (Collection::Starred, false) => vec![
+                    ("Archive", Some(BulkAction::Archive)),
+                    ("Read", Some(BulkAction::MarkRead)),
+                    ("Unread", Some(BulkAction::MarkUnread)),
+                    ("Unsave", Some(BulkAction::Unstar)),
+                    select_menu,
+                ],
+                (Collection::Archived, false) => vec![
+                    ("Restore", Some(BulkAction::Star)),
+                    ("Read", Some(BulkAction::MarkRead)),
+                    ("Unread", Some(BulkAction::MarkUnread)),
+                    select_menu,
+                ],
+                _ => vec![
+                    ("Read", Some(BulkAction::MarkRead)),
+                    ("Unread", Some(BulkAction::MarkUnread)),
+                    ("Save", Some(BulkAction::Star)),
+                    ("Unsave", Some(BulkAction::Unstar)),
+                    select_menu,
+                ],
+            };
             let cells = divide(x1 - x0, actions.len() as i32);
             let mut x = x0;
             for ((label, action), w) in actions.iter().zip(cells) {
@@ -856,7 +963,7 @@ impl InoInkHome {
         let count = if total > 1 || !plus.is_empty() { format!("{page} / {total}{plus}") } else { String::new() };
         if let Some(controls) = list_controls {
             // Show, Group by and Sort by, each with its own menu, then the page number.
-            let cw = (x1 - x0) * 2 / 7;
+            let cw = (x1 - x0) * if controls.len() == 2 { 3 } else { 2 } / 7;
             let mut x = x0;
             for (text, id) in controls {
                 let r = rect![x, rect.min.y, x + cw, rect.max.y];
@@ -950,6 +1057,18 @@ impl InoInkHome {
         let Some(top) = self.children[TOP].downcast_mut::<TopBar>() else { return };
         for icon in top.children_mut().iter_mut().filter_map(|c| c.downcast_mut::<Icon>()) {
             if (icon.name == "sync" || icon.name == "sync-0") && icon.name != name {
+                icon.name = name.to_string();
+                rq.add(RenderData::new(icon.id(), icon.rect, UpdateMode::Gui));
+            }
+        }
+    }
+
+    /// The top bar's mark-all-read button reads as Archive in Read later.
+    fn update_archive_icon(&mut self, rq: &mut RenderQueue, context: &Context) {
+        let name = if self.selecting.is_none() && self.archive_all_applies(context) { "archive" } else { "mark-read" };
+        let Some(top) = self.children[TOP].downcast_mut::<TopBar>() else { return };
+        for icon in top.children_mut().iter_mut().filter_map(|c| c.downcast_mut::<Icon>()) {
+            if (icon.name == "mark-read" || icon.name == "archive") && icon.name != name {
                 icon.name = name.to_string();
                 rq.add(RenderData::new(icon.id(), icon.rect, UpdateMode::Gui));
             }
@@ -1172,6 +1291,12 @@ impl InoInkHome {
                 context.inoink.set_view_options(o);
                 self.reset(hub, rq, context);
             }
+            InoInkEntry::KindFilter(k) => {
+                let mut o = context.inoink.view_options();
+                o.kind = *k;
+                context.inoink.set_view_options(o);
+                self.reset(hub, rq, context);
+            }
             InoInkEntry::Select(p) => self.start_selection(*p, hub, rq, context),
             InoInkEntry::ToggleSelectMode => {
                 if self.selecting.take().is_some() {
@@ -1183,6 +1308,19 @@ impl InoInkHome {
             InoInkEntry::MarkRead(span) => {
                 if self.showing_cats {
                     self.notify("Open a list to mark it read", hub, rq, context);
+                    return;
+                }
+                if self.selecting.is_none() && self.archive_all_applies(context) && *span == ListSpan::All {
+                    // Read later has no unread to mark: the same button archives the list shown
+                    // (what the chips leave).
+                    let n = self.archive_all_count(context);
+                    let limit = inoink::store::BULK_LIMIT;
+                    if n == 0 {
+                        self.notify("Nothing to archive", hub, rq, context);
+                    } else {
+                        let what = if n > limit { format!("the first {limit} of {n} articles") } else if n == 1 { "1 article".to_string() } else { format!("{n} articles") };
+                        self.confirm(format!("Move {what} from Read later to Archive?"), InoInkEntry::ConfirmArchiveAll, rq, context);
+                    }
                     return;
                 }
                 let was_selecting = self.selecting.take().is_some();
@@ -1227,6 +1365,18 @@ impl InoInkHome {
                         sel.anchor = Some(*id);
                     }
                     self.refresh_selection(rq, context);
+                }
+            }
+            InoInkEntry::ConfirmArchiveAll => {
+                let ids = context
+                    .inoink
+                    .store()
+                    .and_then(|s| s.query_ids(&self.query(context, None, 0), inoink::store::BULK_LIMIT).ok())
+                    .unwrap_or_default();
+                self.selecting = None;
+                match apply_bulk_action(context, &ids, BulkAction::Archive) {
+                    Ok(_) => self.load_page(hub, rq, context),
+                    Err(m) => self.notify(&m, hub, rq, context),
                 }
             }
             InoInkEntry::BulkApply(a) => {
@@ -1514,37 +1664,43 @@ impl View for InoInkHome {
             }
             Event::ToggleNear(id @ (ViewId::FilterMenu | ViewId::GroupMenu | ViewId::SortMenu), rect) => {
                 let stored = context.inoink.view_options();
+                // The radio buttons mark what is in effect, as the footer does.
+                let shown = Self::effective_options(context);
                 let saved_list = matches!(context.inoink.collection, Collection::Starred | Collection::Archived);
                 let read_later = matches!(context.inoink.collection, Collection::Starred);
                 let mut entries = Vec::new();
                 match id {
                     ViewId::FilterMenu => {
                         entries.push(EntryKind::Message("Show".to_string(), None));
-                        if saved_list {
-                            for p in ProgressFilter::ALL {
-                                entries.push(EntryKind::RadioButton(p.label().to_string(), EntryId::InoInk(InoInkEntry::ProgressFilter(p)), p == stored.progress));
-                            }
-                        } else {
-                            entries.push(EntryKind::RadioButton("Unread only".to_string(), EntryId::InoInk(InoInkEntry::UnreadOnly(true)), stored.unread_only));
-                            entries.push(EntryKind::RadioButton("All articles".to_string(), EntryId::InoInk(InoInkEntry::UnreadOnly(false)), !stored.unread_only));
-                        }
+                        entries.push(EntryKind::RadioButton("Unread only".to_string(), EntryId::InoInk(InoInkEntry::UnreadOnly(true)), stored.unread_only));
+                        entries.push(EntryKind::RadioButton("All articles".to_string(), EntryId::InoInk(InoInkEntry::UnreadOnly(false)), !stored.unread_only));
                     }
                     ViewId::GroupMenu => {
                         entries.push(EntryKind::Message("Group by".to_string(), None));
-                        for g in ArticleGroup::ALL {
-                            entries.push(EntryKind::RadioButton(g.label().to_string(), EntryId::InoInk(InoInkEntry::ViewGroup(g)), g == stored.group));
+                        let groups: &[ArticleGroup] = if read_later {
+                            &ArticleGroup::READ_LATER
+                        } else if saved_list {
+                            &ArticleGroup::ARCHIVE
+                        } else {
+                            &ArticleGroup::FEEDS
+                        };
+                        for &g in groups {
+                            if g == ArticleGroup::Date && !matches!(stored.sort, ArticleSort::Newest | ArticleSort::Oldest | ArticleSort::Saved) {
+                                continue;
+                            }
+                            entries.push(EntryKind::RadioButton(g.label().to_string(), EntryId::InoInk(InoInkEntry::ViewGroup(g)), g == shown.group));
                         }
                     }
                     _ => {
                         entries.push(EntryKind::Message("Sort by".to_string(), None));
-                        for so in ArticleSort::ALL {
+                        let sorts: &[ArticleSort] = if saved_list { &ArticleSort::SAVED } else { &ArticleSort::FEEDS };
+                        // A stored legacy "Saved" sort shows as Newest.
+                        let current = shown.sort;
+                        for &so in sorts {
                             if so == ArticleSort::Source && stored.group == ArticleGroup::Source {
                                 continue;
                             }
-                            if so == ArticleSort::Saved && !read_later {
-                                continue;
-                            }
-                            entries.push(EntryKind::RadioButton(so.label().to_string(), EntryId::InoInk(InoInkEntry::ViewSort(so)), so == stored.sort));
+                            entries.push(EntryKind::RadioButton(so.label().to_string(), EntryId::InoInk(InoInkEntry::ViewSort(so)), so == current));
                         }
                     }
                 }
