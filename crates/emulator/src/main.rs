@@ -779,7 +779,7 @@ enum TourStep {
 /// A deterministic walk through the tabs, an article, the next article, the QR code, the light
 /// panel and the menu.
 fn scripted_tour(rect: Rectangle) -> VecDeque<TourStep> {
-    use plato_core::inoink::model::{ArticleId, Collection};
+    use plato_core::inoink::model::{ArticleId, Collection, ProgressFilter};
     use plato_core::view::inoink::state::Tab;
     let w = rect.width() as i32;
     let dpi = CURRENT_DEVICE.dpi as f32 / 300.0;
@@ -814,7 +814,22 @@ fn scripted_tour(rect: Rectangle) -> VecDeque<TourStep> {
     t.push_back(TourStep::Shot("05b-sort-menu"));
     t.push_back(TourStep::Tap(sort_x, footer_y));
     t.push_back(TourStep::Wait(600));
-    t.push_back(TourStep::Tap(w / 2, row_y(0)));
+    t.push_back(select(InoInkEntry::ProgressFilter(ProgressFilter::InProgress)));
+    t.push_back(TourStep::Wait(600));
+    t.push_back(TourStep::Shot("05c-chips-in-progress"));
+    t.push_back(select(InoInkEntry::ProgressFilter(ProgressFilter::All)));
+    t.push_back(select(InoInkEntry::OpenCategory(Collection::Archived)));
+    t.push_back(TourStep::Wait(800));
+    t.push_back(TourStep::Shot("05d-archive"));
+    t.push_back(select(InoInkEntry::OpenCategory(Collection::Starred)));
+    t.push_back(select(InoInkEntry::ToggleSelectMode));
+    t.push_back(TourStep::Wait(600));
+    t.push_back(TourStep::Shot("05e-select"));
+    t.push_back(select(InoInkEntry::CancelSelection));
+    t.push_back(TourStep::Wait(600));
+    // Read later opens grouped by date saved: under the half-row Today header, the article saved
+    // by tap above comes first, then "A long essay" (1000), the one the rest of the tour reads.
+    t.push_back(TourStep::Tap(w / 2, row_y(1) + row / 2));
     t.push_back(TourStep::Wait(1500));
     t.push_back(TourStep::Shot("06-article"));
     t.push_back(TourStep::Send(Event::OpenDetails(ArticleId(1000))));
