@@ -292,53 +292,108 @@ pub struct SavedProgress {
 /// An article counts as finished at this percentage (Inoreader's threshold).
 pub const FINISHED_PERCENT: u8 = 95;
 
-/// Which saved articles Read later shows, by reading progress.
+/// Which saved articles Read later and the Archive show, by reading progress.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProgressFilter {
     #[default]
     All,
+    /// No longer offered (Inoreader dropped it); stored choices map to All.
     NotStarted,
     InProgress,
     Finished,
+    /// The Archive's "Unfinished".
+    Unfinished,
 }
 
 impl ProgressFilter {
-    pub const ALL: [ProgressFilter; 4] =
-        [ProgressFilter::All, ProgressFilter::NotStarted, ProgressFilter::InProgress, ProgressFilter::Finished];
+    /// Read later's status chips, as on Inoreader.
+    pub const READ_LATER: [ProgressFilter; 3] = [ProgressFilter::All, ProgressFilter::InProgress, ProgressFilter::Finished];
+    /// The Archive's status chips.
+    pub const ARCHIVE: [ProgressFilter; 3] = [ProgressFilter::All, ProgressFilter::Finished, ProgressFilter::Unfinished];
 
     pub fn label(self) -> &'static str {
         match self {
-            ProgressFilter::All => "All articles",
+            ProgressFilter::All => "All",
             ProgressFilter::NotStarted => "Not started",
             ProgressFilter::InProgress => "In progress",
             ProgressFilter::Finished => "Finished",
+            ProgressFilter::Unfinished => "Unfinished",
+        }
+    }
+}
+
+/// Which kind of saved item Read later shows (Inoreader's Articles, Videos, Podcasts chips).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KindFilter {
+    #[default]
+    All,
+    Articles,
+    Videos,
+    Podcasts,
+}
+
+impl KindFilter {
+    pub const CHIPS: [KindFilter; 3] = [KindFilter::Articles, KindFilter::Videos, KindFilter::Podcasts];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KindFilter::All => "All",
+            KindFilter::Articles => "Articles",
+            KindFilter::Videos => "Videos",
+            KindFilter::Podcasts => "Podcasts",
         }
     }
 
-    pub fn short(self) -> &'static str {
+    pub fn kind(self) -> Option<SavedKind> {
         match self {
-            ProgressFilter::All => "All",
-            other => other.label(),
+            KindFilter::All => None,
+            KindFilter::Articles => Some(SavedKind::Article),
+            KindFilter::Videos => Some(SavedKind::Video),
+            KindFilter::Podcasts => Some(SavedKind::Podcast),
         }
     }
 }
 
 impl ArticleSummary {
-    /// "Finished", or "40% \u{b7} 6 min left"; only for saved (Read later or Archive) articles that were started.
-    pub fn progress_label(&self) -> Option<String> {
-        if !self.starred && !self.archived {
-            return None;
+    /// The progress at the right of a saved row, as on Inoreader: "Resume (6 min left)" or "Finished"
+    /// in Read later, "52% read" in the Archive (where finished items carry none).
+    pub fn progress_text(&self) -> Option<String> {
+        if self.starred {
+            if self.finished {
+                return Some("Finished".to_string());
+            }
+            if self.progress == 0 {
+                return None;
+            }
+            return Some(match self.minutes_left() {
+                Some(m) => format!("Resume ({} left)", crate::content::format_minutes(m)),
+                None => format!("{}%", self.progress),
+            });
         }
+        if self.archived && !self.finished && self.progress > 0 {
+            return Some(format!("{}% read", self.progress));
+        }
+        None
+    }
+
+    /// Seconds left to read (230 words a minute) or, for a timed video or podcast, to play;
+    /// 0 when finished, -1 when the length is unknown. Matches the SQL of the "Least time left"
+    /// sort exactly (integer arithmetic), which pages by it.
+    pub fn seconds_left(&self) -> i64 {
         if self.finished {
-            return Some("Finished".to_string());
+            return 0;
         }
-        if self.progress == 0 {
-            return None;
+        let left = 100 - self.progress.min(100) as i64;
+        let timed = matches!(self.kind, Some(SavedKind::Video | SavedKind::Podcast)) && self.length_secs > 0;
+        if timed {
+            self.length_secs as i64 * left / 100
+        } else if self.words > 0 {
+            self.words as i64 * 60 * left / (100 * 230)
+        } else if self.length_secs > 0 {
+            self.length_secs as i64 * left / 100
+        } else {
+            -1
         }
-        Some(match self.minutes_left() {
-            Some(m) => format!("{}% \u{b7} {} left", self.progress, crate::content::format_minutes(m)),
-            None => format!("{}%", self.progress),
-        })
     }
 
     fn minutes_left(&self) -> Option<u32> {
@@ -356,12 +411,12 @@ impl ArticleSummary {
         }
     }
 
-    /// "7 min read", or "19 min video" / "52 min podcast" when Inoreader gives the duration.
+    /// "7 min read", or "19 min video" / "52 min listen" when Inoreader gives the duration.
     pub fn length_label(&self) -> Option<String> {
         if self.length_secs > 0 {
             let what = match self.kind {
                 Some(SavedKind::Video) => Some("video"),
-                Some(SavedKind::Podcast) => Some("podcast"),
+                Some(SavedKind::Podcast) => Some("listen"),
                 _ => None,
             };
             if let Some(w) = what {
@@ -390,19 +445,27 @@ pub enum ArticleSort {
     Longest,
     Title,
     Source,
-    /// Read later only: when it was saved, newest first.
+    /// Superseded by Newest in Read later (which orders by date saved); kept for stored choices.
     Saved,
+    /// Saved lists only: furthest read first.
+    Progress,
+    /// Saved lists only: least reading (or listening) time left first.
+    TimeLeft,
 }
 
 impl ArticleSort {
-    pub const ALL: [ArticleSort; 7] = [
+    /// The sorts of feeds, folders and tags.
+    pub const FEEDS: [ArticleSort; 6] =
+        [ArticleSort::Newest, ArticleSort::Oldest, ArticleSort::Shortest, ArticleSort::Longest, ArticleSort::Title, ArticleSort::Source];
+    /// The sorts of Read later and the Archive, in Inoreader's order.
+    pub const SAVED: [ArticleSort; 7] = [
         ArticleSort::Newest,
         ArticleSort::Oldest,
-        ArticleSort::Shortest,
-        ArticleSort::Longest,
-        ArticleSort::Title,
         ArticleSort::Source,
-        ArticleSort::Saved,
+        ArticleSort::Longest,
+        ArticleSort::Shortest,
+        ArticleSort::Progress,
+        ArticleSort::TimeLeft,
     ];
 
     pub fn label(self) -> &'static str {
@@ -411,21 +474,24 @@ impl ArticleSort {
             ArticleSort::Oldest => "Oldest first",
             ArticleSort::Shortest => "Shortest first",
             ArticleSort::Longest => "Longest first",
-            ArticleSort::Title => "Title A\u{2013}Z",
-            ArticleSort::Source => "Source A\u{2013}Z",
-            ArticleSort::Saved => "Recently saved",
+            ArticleSort::Title => "Title (A to Z)",
+            ArticleSort::Source => "Source (A to Z)",
+            ArticleSort::Saved => "Newest first",
+            ArticleSort::Progress => "Most progress first",
+            ArticleSort::TimeLeft => "Least time left",
         }
     }
 
     pub fn short(self) -> &'static str {
         match self {
-            ArticleSort::Newest => "Newest",
+            ArticleSort::Newest | ArticleSort::Saved => "Newest",
             ArticleSort::Oldest => "Oldest",
             ArticleSort::Shortest => "Shortest",
             ArticleSort::Longest => "Longest",
             ArticleSort::Title => "Title",
             ArticleSort::Source => "Source",
-            ArticleSort::Saved => "Saved",
+            ArticleSort::Progress => "Progress",
+            ArticleSort::TimeLeft => "Time left",
         }
     }
 }
@@ -468,24 +534,30 @@ pub enum ArticleGroup {
     New,
     Unread,
     Source,
+    /// Read later only: under Today, Yesterday, Earlier this week and the months (headers are
+    /// made by the UI, which knows the clock).
+    Date,
 }
 
 impl ArticleGroup {
-    pub const ALL: [ArticleGroup; 4] = [ArticleGroup::None, ArticleGroup::New, ArticleGroup::Unread, ArticleGroup::Source];
+    pub const FEEDS: [ArticleGroup; 4] = [ArticleGroup::None, ArticleGroup::New, ArticleGroup::Unread, ArticleGroup::Source];
+    pub const READ_LATER: [ArticleGroup; 3] = [ArticleGroup::None, ArticleGroup::Source, ArticleGroup::Date];
+    pub const ARCHIVE: [ArticleGroup; 2] = [ArticleGroup::None, ArticleGroup::Source];
 
     pub fn label(self) -> &'static str {
         match self {
             ArticleGroup::None => "No grouping",
             ArticleGroup::New => "New first",
             ArticleGroup::Unread => "Unread first",
-            ArticleGroup::Source => "By source",
+            ArticleGroup::Source => "By feed",
+            ArticleGroup::Date => "By date saved",
         }
     }
 
     /// The header an item falls under, if this grouping has headers.
     pub fn header(self, item: &ArticleSummary) -> Option<String> {
         match self {
-            ArticleGroup::None => None,
+            ArticleGroup::None | ArticleGroup::Date => None,
             ArticleGroup::New => Some(if item.new { "New" } else { "Earlier" }.to_string()),
             ArticleGroup::Unread => Some(if item.read { "Read" } else { "Unread" }.to_string()),
             ArticleGroup::Source => Some(if item.source.is_empty() { "Unknown source".to_string() } else { item.source.clone() }),
@@ -504,6 +576,9 @@ pub struct ViewOptions {
     /// Read later only: which saved articles to show by reading progress.
     #[serde(default)]
     pub progress: ProgressFilter,
+    /// Read later only: which kind of item to show.
+    #[serde(default)]
+    pub kind: KindFilter,
 }
 
 impl ViewOptions {
@@ -511,34 +586,84 @@ impl ViewOptions {
     /// everything, and folders, feeds and other streams show everything with unread first.
     pub fn default_for(c: &Collection) -> ViewOptions {
         match c {
-            Collection::All | Collection::Unread => {
-                ViewOptions { unread_only: true, group: ArticleGroup::None, sort: ArticleSort::Newest, progress: ProgressFilter::All }
-            }
-            Collection::Starred => {
-                ViewOptions { unread_only: false, group: ArticleGroup::None, sort: ArticleSort::Saved, progress: ProgressFilter::All }
-            }
-            Collection::Archived => {
-                ViewOptions { unread_only: false, group: ArticleGroup::None, sort: ArticleSort::Newest, progress: ProgressFilter::All }
-            }
-            _ => ViewOptions { unread_only: false, group: ArticleGroup::Unread, sort: ArticleSort::Newest, progress: ProgressFilter::All },
+            Collection::All | Collection::Unread => ViewOptions {
+                unread_only: true,
+                group: ArticleGroup::None,
+                sort: ArticleSort::Newest,
+                progress: ProgressFilter::All,
+                kind: KindFilter::All,
+            },
+            Collection::Starred => ViewOptions {
+                unread_only: false,
+                group: ArticleGroup::Date,
+                sort: ArticleSort::Newest,
+                progress: ProgressFilter::All,
+                kind: KindFilter::All,
+            },
+            Collection::Archived => ViewOptions {
+                unread_only: false,
+                group: ArticleGroup::None,
+                sort: ArticleSort::Newest,
+                progress: ProgressFilter::All,
+                kind: KindFilter::All,
+            },
+            _ => ViewOptions {
+                unread_only: false,
+                group: ArticleGroup::Unread,
+                sort: ArticleSort::Newest,
+                progress: ProgressFilter::All,
+                kind: KindFilter::All,
+            },
         }
     }
 
     /// What is actually applied: no "unread first" when only unread is shown, and no source
-    /// sort inside a source grouping. Read later filters by progress instead of by unread; the
-    /// progress filter belongs to Read later and the Archive, the saved-date sort to Read later alone.
+    /// sort inside a source grouping. Read later and the Archive filter by progress instead of
+    /// by unread; the kind filter and the date grouping belong to Read later alone.
     pub fn effective(self, c: &Collection) -> ViewOptions {
         let mut v = self;
         if matches!(c, Collection::Unread) {
             v.unread_only = true;
         }
-        if matches!(c, Collection::Starred | Collection::Archived) {
-            v.unread_only = false;
-        } else {
-            v.progress = ProgressFilter::All;
-        }
-        if !matches!(c, Collection::Starred) && v.sort == ArticleSort::Saved {
-            v.sort = ArticleSort::Newest;
+        match c {
+            Collection::Starred => {
+                v.unread_only = false;
+                if !ProgressFilter::READ_LATER.contains(&v.progress) {
+                    v.progress = ProgressFilter::All;
+                }
+                if matches!(v.sort, ArticleSort::Saved | ArticleSort::Title) {
+                    v.sort = ArticleSort::Newest;
+                }
+                if !ArticleGroup::READ_LATER.contains(&v.group) {
+                    v.group = ArticleGroup::None;
+                }
+                if v.group == ArticleGroup::Date && !matches!(v.sort, ArticleSort::Newest | ArticleSort::Oldest) {
+                    v.group = ArticleGroup::None;
+                }
+            }
+            Collection::Archived => {
+                v.unread_only = false;
+                if !ProgressFilter::ARCHIVE.contains(&v.progress) {
+                    v.progress = ProgressFilter::All;
+                }
+                if matches!(v.sort, ArticleSort::Saved | ArticleSort::Title) {
+                    v.sort = ArticleSort::Newest;
+                }
+                if !ArticleGroup::ARCHIVE.contains(&v.group) {
+                    v.group = ArticleGroup::None;
+                }
+                v.kind = KindFilter::All;
+            }
+            _ => {
+                v.progress = ProgressFilter::All;
+                v.kind = KindFilter::All;
+                if matches!(v.sort, ArticleSort::Saved | ArticleSort::Progress | ArticleSort::TimeLeft) {
+                    v.sort = ArticleSort::Newest;
+                }
+                if v.group == ArticleGroup::Date {
+                    v.group = ArticleGroup::None;
+                }
+            }
         }
         if v.group == ArticleGroup::Unread && v.unread_only {
             v.group = ArticleGroup::None;
@@ -561,6 +686,10 @@ pub struct Cursor {
     pub id: ArticleId,
     pub new: bool,
     pub saved_at: i64,
+    pub progress: u8,
+    pub finished: bool,
+    /// Seconds left to read or listen; -1 unknown (see `ArticleSummary::seconds_left`).
+    pub seconds_left: i64,
 }
 
 impl From<&ArticleSummary> for Cursor {
@@ -574,6 +703,9 @@ impl From<&ArticleSummary> for Cursor {
             id: a.id,
             new: a.new,
             saved_at: a.saved_at,
+            progress: a.progress,
+            finished: a.finished,
+            seconds_left: a.seconds_left(),
         }
     }
 }
@@ -608,8 +740,10 @@ pub struct ArticleQuery {
     /// Start of the current visit to the list: an unread article counts as new unless it was
     /// seen before this time. 0 makes every unread article new.
     pub visit_start_usec: i64,
-    /// Read later only: filter by reading progress.
+    /// Saved lists only: filter by reading progress.
     pub progress: ProgressFilter,
+    /// Read later only: filter by kind of item.
+    pub kind: KindFilter,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -642,6 +776,8 @@ pub enum BulkAction {
     MarkUnread,
     Star,
     Unstar,
+    /// Move to Inoreader's Archive.
+    Archive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -687,11 +823,23 @@ mod view_option_tests {
     fn defaults_per_view() {
         assert_eq!(
             ViewOptions::default_for(&Collection::All),
-            ViewOptions { unread_only: true, group: ArticleGroup::None, sort: ArticleSort::Newest, progress: ProgressFilter::All }
+            ViewOptions {
+                unread_only: true,
+                group: ArticleGroup::None,
+                sort: ArticleSort::Newest,
+                progress: ProgressFilter::All,
+                kind: KindFilter::All
+            }
         );
         assert_eq!(
             ViewOptions::default_for(&Collection::Starred),
-            ViewOptions { unread_only: false, group: ArticleGroup::None, sort: ArticleSort::Saved, progress: ProgressFilter::All }
+            ViewOptions {
+                unread_only: false,
+                group: ArticleGroup::Date,
+                sort: ArticleSort::Newest,
+                progress: ProgressFilter::All,
+                kind: KindFilter::All
+            }
         );
         let folder = ViewOptions::default_for(&Collection::Folder("x".into()));
         assert_eq!((folder.unread_only, folder.group), (false, ArticleGroup::Unread));
@@ -700,26 +848,66 @@ mod view_option_tests {
 
     #[test]
     fn effective_options_drop_redundant_choices() {
-        let v = ViewOptions { unread_only: true, group: ArticleGroup::Unread, sort: ArticleSort::Newest, progress: ProgressFilter::All };
+        let v = ViewOptions {
+            unread_only: true,
+            group: ArticleGroup::Unread,
+            sort: ArticleSort::Newest,
+            progress: ProgressFilter::All,
+            kind: KindFilter::All,
+        };
         assert_eq!(v.effective(&Collection::All).group, ArticleGroup::None);
         let all = ViewOptions { unread_only: false, ..v };
         assert_eq!(all.effective(&Collection::All).group, ArticleGroup::Unread);
         assert!(all.effective(&Collection::Unread).unread_only);
-        let s = ViewOptions { unread_only: false, group: ArticleGroup::Source, sort: ArticleSort::Source, progress: ProgressFilter::All };
+        let s = ViewOptions {
+            unread_only: false,
+            group: ArticleGroup::Source,
+            sort: ArticleSort::Source,
+            progress: ProgressFilter::All,
+            kind: KindFilter::All,
+        };
         assert_eq!(s.effective(&Collection::All).sort, ArticleSort::Newest);
     }
 
     #[test]
-    fn effective_options_keep_progress_and_saved_sort_to_read_later() {
-        let v =
-            ViewOptions { unread_only: true, group: ArticleGroup::None, sort: ArticleSort::Saved, progress: ProgressFilter::InProgress };
+    fn effective_options_keep_saved_choices_to_the_saved_lists() {
+        let v = ViewOptions {
+            unread_only: true,
+            group: ArticleGroup::Date,
+            sort: ArticleSort::Progress,
+            progress: ProgressFilter::InProgress,
+            kind: KindFilter::Podcasts,
+        };
         let e = v.effective(&Collection::Starred);
-        assert_eq!((e.unread_only, e.sort, e.progress), (false, ArticleSort::Saved, ProgressFilter::InProgress));
+        assert_eq!(
+            (e.unread_only, e.sort, e.progress, e.kind),
+            (false, ArticleSort::Progress, ProgressFilter::InProgress, KindFilter::Podcasts)
+        );
+        assert_eq!(e.group, ArticleGroup::None, "the date grouping needs a date sort");
         let f = v.effective(&Collection::Folder("x".into()));
-        assert_eq!((f.sort, f.progress), (ArticleSort::Newest, ProgressFilter::All));
+        assert_eq!((f.sort, f.progress, f.kind, f.group), (ArticleSort::Newest, ProgressFilter::All, KindFilter::All, ArticleGroup::None));
         let a = v.effective(&Collection::Archived);
-        assert_eq!((a.unread_only, a.sort, a.progress), (false, ArticleSort::Newest, ProgressFilter::InProgress));
+        assert_eq!(
+            (a.unread_only, a.sort, a.progress, a.kind, a.group),
+            (false, ArticleSort::Progress, ProgressFilter::All, KindFilter::All, ArticleGroup::None)
+        );
+        // Choices the list no longer offers fall back.
+        let old = ViewOptions { progress: ProgressFilter::NotStarted, sort: ArticleSort::Saved, ..v };
+        let e = old.effective(&Collection::Starred);
+        assert_eq!((e.progress, e.sort), (ProgressFilter::All, ArticleSort::Newest));
+        let e = ViewOptions { progress: ProgressFilter::Unfinished, ..v }.effective(&Collection::Archived);
+        assert_eq!(e.progress, ProgressFilter::Unfinished);
+        let e = ViewOptions { progress: ProgressFilter::Unfinished, ..v }.effective(&Collection::Starred);
+        assert_eq!(e.progress, ProgressFilter::All);
         assert_eq!(ViewOptions::default_for(&Collection::Archived).sort, ArticleSort::Newest);
+    }
+
+    #[test]
+    fn date_group_needs_a_date_sort() {
+        let v = ViewOptions { group: ArticleGroup::Date, sort: ArticleSort::Longest, ..ViewOptions::default_for(&Collection::Starred) };
+        assert_eq!(v.effective(&Collection::Starred).group, ArticleGroup::None);
+        let v = ViewOptions { sort: ArticleSort::Oldest, ..v };
+        assert_eq!(v.effective(&Collection::Starred).group, ArticleGroup::Date);
     }
 
     #[test]
@@ -742,19 +930,23 @@ mod view_option_tests {
             length_secs: 0,
             saved_at: 0,
         };
-        assert_eq!(a.progress_label().as_deref(), Some("40% \u{b7} 6 min left"));
+        assert_eq!(a.progress_text().as_deref(), Some("Resume (6 min left)"));
         a.finished = true;
-        assert_eq!(a.progress_label().as_deref(), Some("Finished"));
+        assert_eq!(a.progress_text().as_deref(), Some("Finished"));
         a.finished = false;
         a.progress = 0;
-        assert_eq!(a.progress_label(), None);
+        assert_eq!(a.progress_text(), None);
         a.progress = 40;
         a.starred = false;
-        assert_eq!(a.progress_label(), None);
+        assert_eq!(a.progress_text(), None);
         let p = ArticleSummary { starred: true, words: 0, progress: 50, kind: Some(SavedKind::Podcast), length_secs: 3102, ..a.clone() };
-        assert_eq!(p.progress_label().as_deref(), Some("50% \u{b7} 26 min left"));
+        assert_eq!(p.progress_text().as_deref(), Some("Resume (26 min left)"));
+        assert_eq!(p.length_label().as_deref(), Some("51 min listen"));
         let v = ArticleSummary { kind: Some(SavedKind::Video), length_secs: 1140, ..p };
         assert_eq!(v.length_label().as_deref(), Some("19 min video"));
+        let archived = ArticleSummary { starred: false, archived: true, progress: 52, ..a.clone() };
+        assert_eq!(archived.progress_text().as_deref(), Some("52% read"));
+        assert_eq!(ArticleSummary { finished: true, ..archived }.progress_text(), None);
     }
 
     #[test]

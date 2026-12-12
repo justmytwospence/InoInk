@@ -512,7 +512,12 @@ fn fixtures(args: &[String]) -> Result<()> {
     }])?;
     let base_ts = 1_800_000_000i64;
     let ctl = Control::new(Arc::new(AtomicBool::new(false)));
-    for (i, (title, html)) in fixture_articles().into_iter().enumerate() {
+    // Saved dates are relative to now, so Read later shows live date groups.
+    let now = inoink::util::now_secs();
+    let article_progress = |percent, finished| SavedProgress { kind: SavedKind::Article, length_secs: None, percent, finished };
+    let fixtures = fixture_articles();
+    let extra_html = fixtures[2].1.clone();
+    for (i, (title, html)) in fixtures.into_iter().enumerate() {
         let id = 1000 + i as u64;
         let mut cats = vec!["user/1/state/com.google/reading-list".to_string()];
         if i == 0 || i == 1 || i == 5 {
@@ -535,8 +540,17 @@ fn fixtures(args: &[String]) -> Result<()> {
             summary_html: html,
             categories: cats,
             excerpt: false,
-            saved_at: None,
-            saved_progress: None,
+            saved_at: match i {
+                0 => Some(now - 600),
+                1 => Some(now - 7_200),
+                5 => Some(now - 86_400),
+                _ => None,
+            },
+            saved_progress: match i {
+                0 => Some(article_progress(30, false)),
+                1 => Some(article_progress(100, true)),
+                _ => None,
+            },
         };
         store.upsert_article(&rec, 0)?;
         let state = cache.cache_article(&mut store, &FixtureImages, ArticleId(id), &ctl)?;
@@ -562,6 +576,58 @@ fn fixtures(args: &[String]) -> Result<()> {
                 style: inoink::highlight::HighlightStyle::Shaded,
                 color: inoink::highlight::HighlightColor::Gray,
             })?;
+        }
+    }
+    // Saved podcasts, videos and archived items, for Read later's chips and the Archive.
+    let day = 86_400;
+    let extras: [(u64, &str, &str, &str, i64, SavedProgress, bool); 4] = [
+        (
+            1100,
+            "A podcast episode",
+            "feed/https://podcast.example/rss",
+            "Example Podcast",
+            3 * day,
+            SavedProgress { kind: SavedKind::Podcast, length_secs: Some(3120), percent: 40, finished: false },
+            false,
+        ),
+        (
+            1101,
+            "A video essay",
+            "feed/https://video.example/rss",
+            "Example Videos",
+            40 * day,
+            SavedProgress { kind: SavedKind::Video, length_secs: Some(1140), percent: 0, finished: false },
+            false,
+        ),
+        (1102, "An archived long read", feed, "Example Blog", 5 * day, article_progress(52, false), true),
+        (1103, "A finished archived piece", feed, "Example Blog", 6 * day, article_progress(100, true), true),
+    ];
+    for (id, title, stream, source, age, progress, archived) in extras {
+        let rec = ArticleRecord {
+            id,
+            title: title.into(),
+            author: "Fixture Author".into(),
+            origin_stream: stream.into(),
+            origin_title: source.into(),
+            canonical_url: format!("https://blog.example/posts/{id}"),
+            published: base_ts - age,
+            timestamp_usec: (base_ts - age) * 1_000_000,
+            raw_json: "{}".into(),
+            summary_html: extra_html.clone(),
+            categories: vec![
+                "user/1/state/com.google/reading-list".into(),
+                "user/1/state/com.google/read".into(),
+                "user/1/state/com.google/starred".into(),
+            ],
+            excerpt: false,
+            saved_at: Some(now - age),
+            saved_progress: Some(progress),
+        };
+        store.upsert_article(&rec, 0)?;
+        let state = cache.cache_article(&mut store, &FixtureImages, ArticleId(id), &ctl)?;
+        println!("{id}: {title} -> {state:?}");
+        if archived {
+            store.archive(ArticleId(id))?;
         }
     }
     store.checkpoint()?;

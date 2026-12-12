@@ -59,6 +59,8 @@ pub enum InoInkEntry {
     UnreadOnly(bool),
     /// Read later: show articles by reading progress.
     ProgressFilter(ProgressFilter),
+    KindFilter(KindFilter),
+    ConfirmArchiveAll,
     ViewGroup(ArticleGroup),
     ViewSort(ArticleSort),
     CategorySort(CategorySort),

@@ -25,6 +25,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0011.sql"),
     include_str!("../migrations/0012.sql"),
     include_str!("../migrations/0013.sql"),
+    include_str!("../migrations/0014.sql"),
 ];
 
 /// Highest schema version this build understands.
@@ -998,8 +999,17 @@ impl Store {
             match q.progress {
                 ProgressFilter::All => {}
                 ProgressFilter::NotStarted => push(&mut sql, &format!("({progress}=0 AND NOT {finished})"), vec![]),
+                ProgressFilter::Unfinished => push(&mut sql, &format!("NOT {finished}"), vec![]),
                 ProgressFilter::InProgress => push(&mut sql, &format!("({progress}>0 AND NOT {finished})"), vec![]),
                 ProgressFilter::Finished => push(&mut sql, &finished, vec![]),
+            }
+            if let Some(k) = q.kind.kind() {
+                // Videos are YouTube, podcasts have audio; everything else (unknown included) is an article.
+                push(
+                    &mut sql,
+                    "COALESCE((SELECT kind FROM saved_items si WHERE si.account=a.account AND si.article=a.id),'article')=?",
+                    vec![k.as_str().to_string().into()],
+                );
             }
         }
         if let Some(text) = &q.search {
@@ -1314,8 +1324,9 @@ impl Store {
         };
         // Ordering: group keys first, then the sort keys, then the id. Each key is
         // (expression, descending, the cursor's value for it).
-        let opts = ViewOptions { unread_only: q.unread_only, group: q.group, sort: q.sort, progress: q.progress }
+        let opts = ViewOptions { unread_only: q.unread_only, group: q.group, sort: q.sort, progress: q.progress, kind: q.kind }
             .effective(q.collection.as_ref().unwrap_or(&Collection::All));
+        let saved_order = matches!(q.collection, Some(Collection::Starred));
         let time_expr = "CASE WHEN a.published > 0 THEN a.published ELSE a.timestamp_usec / 1000000 END".to_string();
         let src_expr = "a.origin_title COLLATE NOCASE".to_string();
         let title_expr = "a.title COLLATE NOCASE".to_string();
@@ -1324,7 +1335,7 @@ impl Store {
         let int = |v: i64| Some(rusqlite::types::Value::Integer(v));
         let mut keys: Vec<Key> = Vec::new();
         match opts.group {
-            ArticleGroup::None => {}
+            ArticleGroup::None | ArticleGroup::Date => {}
             ArticleGroup::New => keys.push((new_expr.clone(), true, cur.and_then(|c| int(c.new as i64)))),
             ArticleGroup::Unread => keys.push((read_expr.clone(), false, cur.and_then(|c| int(c.read as i64)))),
             ArticleGroup::Source => keys.push((src_expr.clone(), false, cur.map(|c| c.source.clone().into()))),
@@ -1337,8 +1348,38 @@ impl Store {
                 keys.push((SAVED_AT_EXPR.to_string(), true, cur.and_then(|c| int(c.saved_at))));
                 keys.push(time_key(true));
             }
+            // Read later is ordered by when each item was saved, as on Inoreader.
+            ArticleSort::Newest if saved_order => {
+                keys.push((SAVED_AT_EXPR.to_string(), true, cur.and_then(|c| int(c.saved_at))));
+                keys.push(time_key(true));
+            }
+            ArticleSort::Oldest if saved_order => {
+                keys.push((SAVED_AT_EXPR.to_string(), false, cur.and_then(|c| int(c.saved_at))));
+                keys.push(time_key(false));
+            }
             ArticleSort::Newest => keys.push(time_key(true)),
             ArticleSort::Oldest => keys.push(time_key(false)),
+            ArticleSort::Progress => {
+                keys.push((finished_expr.clone(), false, cur.and_then(|c| int(c.finished as i64))));
+                keys.push((progress_expr.clone(), true, cur.and_then(|c| int(c.progress as i64))));
+                keys.push(time_key(true));
+            }
+            ArticleSort::TimeLeft => {
+                // Unfinished items with a known length first, least time left first.
+                let kind = "(SELECT kind FROM saved_items si WHERE si.account=a.account AND si.article=a.id)";
+                let len = "COALESCE((SELECT length_secs FROM saved_items si WHERE si.account=a.account AND si.article=a.id),0)";
+                let left = format!("(100 - MIN({progress_expr}, 100))");
+                let secs = format!(
+                    "(CASE WHEN {finished_expr} THEN 0 \
+                     WHEN {kind} IN ('video','podcast') AND {len} > 0 THEN {len} * {left} / 100 \
+                     WHEN a.words > 0 THEN a.words * 60 * {left} / 23000 \
+                     WHEN {len} > 0 THEN {len} * {left} / 100 ELSE -1 END)"
+                );
+                keys.push((finished_expr.clone(), false, cur.and_then(|c| int(c.finished as i64))));
+                keys.push((format!("({secs} < 0)"), false, cur.and_then(|c| int((c.seconds_left < 0) as i64))));
+                keys.push((secs, false, cur.and_then(|c| int(c.seconds_left))));
+                keys.push(time_key(true));
+            }
             ArticleSort::Shortest => {
                 keys.push(unknown_key());
                 keys.push(words_key(false));
@@ -1559,10 +1600,19 @@ impl Store {
             BulkAction::MarkUnread => (Membership::Read, false),
             BulkAction::Star => (Membership::Starred, true),
             BulkAction::Unstar => (Membership::Starred, false),
+            BulkAction::Archive => (Membership::Archived, true),
         };
         for id in &ids {
-            let prev = effective_tx(&tx, &account, ArticleId::from_db(*id), &m)?;
+            let article = ArticleId::from_db(*id);
+            let prev = effective_tx(&tx, &account, article, &m)?;
+            // Read later and the Archive exclude each other: undo restores both.
+            let prev_starred = effective_tx(&tx, &account, article, &Membership::Starred)?;
+            let prev_archived = effective_tx(&tx, &account, article, &Membership::Archived)?;
             tx.execute("INSERT OR REPLACE INTO bulk_prev(scope,article,prev) VALUES(?1,?2,?3)", params![sel.id, id, prev as i64])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO bulk_prev_saved(scope,article,prev_starred,prev_archived) VALUES(?1,?2,?3,?4)",
+                params![sel.id, id, prev_starred as i64, prev_archived as i64],
+            )?;
             set_intent_tx(&tx, &account, ArticleId::from_db(*id), &m, v)?;
         }
         tx.execute("INSERT OR REPLACE INTO bulk_applied(scope,membership,undone) VALUES(?1,?2,0)", params![sel.id, m.key()])?;
@@ -1589,13 +1639,30 @@ impl Store {
             return Err(Error::InvalidRequest("already undone".into()));
         }
         let m = Membership::from_key(&membership)?;
-        let items: Vec<(i64, i64)> = {
-            let mut stmt = tx.prepare("SELECT article, prev FROM bulk_prev WHERE scope=?1")?;
-            let rows = stmt.query_map(params![scope], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        type Prev = (i64, i64, Option<i64>, Option<i64>);
+        let items: Vec<Prev> = {
+            let mut stmt = tx.prepare(
+                "SELECT p.article, p.prev, s.prev_starred, s.prev_archived FROM bulk_prev p \
+                 LEFT JOIN bulk_prev_saved s ON s.scope=p.scope AND s.article=p.article WHERE p.scope=?1",
+            )?;
+            let rows = stmt.query_map(params![scope], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        for (article, prev) in items {
-            set_intent_tx(&tx, &account, ArticleId::from_db(article), &m, prev != 0)?;
+        for (article, prev, prev_starred, prev_archived) in items {
+            let id = ArticleId::from_db(article);
+            match (prev_starred, prev_archived) {
+                (Some(starred), Some(archived)) if matches!(m, Membership::Starred | Membership::Archived) => {
+                    // The membership that was off goes first: turning one on turns the other off.
+                    let mut both = [(Membership::Starred, starred != 0), (Membership::Archived, archived != 0)];
+                    both.sort_by_key(|(_, on)| *on);
+                    for (m, on) in both {
+                        set_intent_tx(&tx, &account, id, &m, on)?;
+                    }
+                }
+                _ => {
+                    set_intent_tx(&tx, &account, id, &m, prev != 0)?;
+                }
+            }
         }
         tx.execute("UPDATE bulk_applied SET undone=1 WHERE scope=?1", params![scope])?;
         tx.commit()?;

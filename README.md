@@ -28,9 +28,13 @@ public API and does not try to match the Inoreader website feature for feature; 
   and InoInk sends it and fetches new articles right away. Unread headlines you have not seen
   before carry a bar on the left; selection mode (the check-box button in the top bar) marks or
   saves many articles at once.
-- Read later and the Archive show how far you got in each saved article ("Finished", "40% · 6 min left"),
-  filters by progress (Not started, In progress, Finished), and sorts by when you saved it. It
-  reads Inoreader's progress (undocumented, read-only) and adds your reading on the Kobo; an
+- Read later and the Archive look like Inoreader's: chips above the footer (All, In progress, Finished,
+  then Articles, Videos, Podcasts in Read later; All, Finished, Unfinished in the Archive) with
+  counts, rows that say "Resume (6 min left)" or "Finished" ("52% read" in the Archive) and when
+  you saved them, sorting by date saved, source, length, progress or time left, and grouping by date saved
+  (Today, Yesterday, Earlier this week, months). Selection mode archives or restores many at once,
+  and the top bar's button archives all of Read later after asking.
+  It reads Inoreader's progress (undocumented, read-only) and adds your reading on the Kobo; an
   article you started on inoreader.com opens near where you stopped.
 - A compact list that uses the full width: bold for unread, the source, a relative date
   ("3 h ago") and the reading time ("6 min read") on one line, with the saved mark and the
@@ -197,7 +201,7 @@ and tokens.
   the middle for the bar: tap the article's title (or the arrow) to return to the list,
   **Archive** moves the article to your Inoreader Archive, **Aa** changes the font and spacing.
   Paging past the last page opens a small popup to mark it read, archive it or keep it unread.
-- Tap the active tab to choose a folder (from **Newsfeed**) or the Archive, Web pages, Annotations or a tag (from **Read later**).
+- Tap the active tab to choose a folder (from **Newsfeed**) or the Archive, Web pages, Annotations or a tag (from **Read later**); while the list of views is open the tab reads **Feeds** or **Saved**.
 - To clear a list: the check-mark button in the top bar marks it all read (after asking), a
   held headline's menu offers **Mark read up to here** and **from here down**, and at the end of
   an unread list **Mark N read** clears what you skimmed in one tap. Saved articles stay unread.

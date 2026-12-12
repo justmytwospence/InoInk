@@ -1002,7 +1002,7 @@ fn headline_tap_opens_ribbon_tap_saves_hold_shows_the_menu() {
     let item = e.context.inoink.store().unwrap().query_articles(&ArticleQuery { collection: Some(Collection::All), limit: 1, ..Default::default() }).unwrap().items[0].clone();
     let id = item.id;
     let rect = Rectangle::new(Point::new(0, 0), Point::new(1264, 163));
-    let mut row = ArticleRow::new(rect, item, 0, RowMode::OpenMenu, false);
+    let mut row = ArticleRow::new(rect, item, 0, RowMode::OpenMenu, false, plato_core::view::inoink::row::RowLook::default());
     let mut e = e;
     let mut run = |g: GestureEvent| {
         let mut bus = VecDeque::new();
@@ -1242,8 +1242,109 @@ fn read_later_filters_by_progress() {
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::ProgressFilter(inoink::model::ProgressFilter::InProgress))));
     assert_eq!(e.context.inoink.view_options().progress, inoink::model::ProgressFilter::InProgress);
     assert_eq!(rows(&home), vec![2]);
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::ProgressFilter(inoink::model::ProgressFilter::NotStarted))));
-    assert_eq!(rows(&home), vec![1]);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::ProgressFilter(inoink::model::ProgressFilter::All))));
+    assert_eq!(rows(&home), vec![2, 1], "tapping the active chip again turns it off");
+}
+
+fn chip_labels(home: &InoInkHome) -> Option<Vec<String>> {
+    home.children()[4].children().iter().find_map(|c| c.downcast_ref::<plato_core::view::inoink::chips::ChipRow>()).map(|c| c.labels())
+}
+
+#[test]
+fn read_later_shows_chips_with_counts() {
+    let mut e = env();
+    with_web_progress(&mut e, 2, 30);
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    assert_eq!(chip_labels(&home), None, "not in the Newsfeed");
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Saved))));
+    let want = ["All 2", "In progress 1", "Finished 0", "Articles 2", "Videos 0", "Podcasts 0"];
+    assert_eq!(chip_labels(&home).unwrap(), want);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::KindFilter(KindFilter::Podcasts))));
+    assert_eq!(rows(&home), Vec::<u64>::new());
+    assert_eq!(chip_labels(&home).unwrap()[..3], ["All 0", "In progress 0", "Finished 0"]);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::KindFilter(KindFilter::All))));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Archived))));
+    assert_eq!(chip_labels(&home).unwrap(), ["All 0", "Finished 0", "Unfinished 0"]);
+}
+
+#[test]
+fn chips_cost_one_unit() {
+    let mut e = env();
+    {
+        let store = e.context.inoink.store_mut().unwrap();
+        for id in 10..30u64 {
+            store.upsert_article(&rec(id, id as i64 * 1_000_000, true), 0).unwrap();
+        }
+    }
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let n = rows(&home).len();
+    assert!(n > 3);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Saved))));
+    assert_eq!(rows(&home).len(), n - 1);
+}
+
+#[test]
+fn selection_footer_offers_archive_in_read_later_and_restore_in_archive() {
+    let mut e = env();
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Saved))));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Select(SelectPreset::Page))));
+    // Prev, next, then Archive first.
+    let archive = *home.children()[6].children()[2].rect();
+    tap_home(&mut home, &mut e, archive);
+    let st = e.context.inoink.store().unwrap();
+    assert!(st.effective(ArticleId(1), &Membership::Archived).unwrap() && st.effective(ArticleId(2), &Membership::Archived).unwrap());
+    assert!(!st.effective(ArticleId(1), &Membership::Starred).unwrap());
+    assert!(has_undo(&e));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Archived))));
+    assert_eq!(rows(&home), vec![2, 1]);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Select(SelectPreset::Page))));
+    let restore = *home.children()[6].children()[2].rect();
+    tap_home(&mut home, &mut e, restore);
+    let st = e.context.inoink.store().unwrap();
+    assert!(st.effective(ArticleId(1), &Membership::Starred).unwrap() && !st.effective(ArticleId(1), &Membership::Archived).unwrap());
+}
+
+#[test]
+fn archive_all_asks_then_moves_everything_and_undoes() {
+    let mut e = env();
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Saved))));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::MarkRead(ListSpan::All))));
+    assert!(locate_by_id(&home, ViewId::ConfirmDialog).is_some(), "asks first");
+    assert!(e.context.inoink.store().unwrap().effective(ArticleId(1), &Membership::Starred).unwrap());
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::ConfirmArchiveAll)));
+    assert_eq!(rows(&home), Vec::<u64>::new(), "Read later is empty");
+    assert!(e.context.inoink.store().unwrap().effective(ArticleId(2), &Membership::Archived).unwrap());
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::UndoDone)));
+    assert_eq!(rows(&home), vec![2, 1]);
+}
+
+#[test]
+fn archive_all_follows_the_chips_and_not_a_selection() {
+    let mut e = env();
+    with_web_progress(&mut e, 2, 30);
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Saved))));
+    // While selecting, the button is Mark read again: no Archive all prompt.
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Select(SelectPreset::Page))));
+    assert_eq!(chip_labels(&home), None, "no chips while selecting");
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::MarkRead(ListSpan::All))));
+    assert!(locate_by_id(&home, ViewId::ConfirmDialog).is_none());
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::CancelSelection)));
+    // With In progress chosen, only the article in progress is archived.
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::ProgressFilter(ProgressFilter::InProgress))));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::MarkRead(ListSpan::All))));
+    assert!(locate_by_id(&home, ViewId::ConfirmDialog).is_some());
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::ConfirmArchiveAll)));
+    let st = e.context.inoink.store().unwrap();
+    assert!(st.effective(ArticleId(2), &Membership::Archived).unwrap());
+    assert!(st.effective(ArticleId(1), &Membership::Starred).unwrap(), "not in progress: stays");
 }
 
 #[test]
@@ -1563,6 +1664,13 @@ fn active_tab_names_the_view() {
     assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Archive \u{25be}"]);
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Tag("A very long tag name indeed".into())))));
     assert_eq!(home.tab_labels()[1], "A very long tag n\u{2026} \u{25be}");
+    // The picker names the section, so its first row is the only "Read later".
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Saved))));
+    assert!(e.context.inoink.show_categories);
+    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Saved \u{25be}"]);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
+    assert_eq!(home.tab_labels(), vec!["Feeds \u{25be}", "Read later (2)"]);
 }
 
 #[test]
