@@ -15,6 +15,78 @@ use std::time::Duration;
 use tempfile::tempdir;
 use url::Url;
 
+#[test]
+fn bounded_preparation_rejects_amplification_and_unwraps_external_links() {
+    let limits =
+        PreparationLimits { max_input_bytes: 4096, max_output_bytes: 4096, max_url_bytes: 1024, max_url_work: 200, external_links: true };
+    let base = format!("https://example.com/{}/", "a".repeat(100));
+    let links = "<a href='x'>hello</a>".repeat(4);
+    let prep = |html: &str, l| prepare_article_bounded(html, Some(&base), &ArticleMeta::default(), &AssetMap::new(), l);
+    assert!(prep(&links, limits).is_none());
+    let without_links = prep(&format!("{links}<a href='#ok'>anchor</a>"), PreparationLimits { external_links: false, ..limits }).unwrap();
+    assert!(without_links.html.contains("hello"));
+    assert!(without_links.html.contains("href=\"#ok\""));
+    assert!(!without_links.html.contains("href=\"https:"));
+    assert!(prep(&"&".repeat(1000), PreparationLimits { max_output_bytes: 500, ..limits }).is_none());
+    assert!(prep(&"x".repeat(4097), limits).is_none());
+}
+
+#[test]
+fn bounded_article_rejects_excessive_parser_nesting() {
+    let limits = PreparationLimits {
+        max_input_bytes: 100_000,
+        max_output_bytes: 100_000,
+        max_url_bytes: 8192,
+        max_url_work: 100_000,
+        external_links: true,
+    };
+    let nested = format!("{}text{}", "<div>".repeat(200), "</div>".repeat(200));
+    assert!(prepare_article_bounded(&nested, None, &ArticleMeta::default(), &AssetMap::new(), limits).is_none());
+}
+
+#[test]
+fn bounded_cache_does_not_publish_rejected_article() {
+    let (dir, mut store, _) = setup();
+    let limits =
+        PreparationLimits { max_input_bytes: 32, max_output_bytes: 4096, max_url_bytes: 8192, max_url_work: 4096, external_links: true };
+    let cache = Cache::new(&dir.path().join("bounded"), "acct", CacheConfig { preparation_limits: Some(limits), ..Default::default() });
+    store.upsert_article(&rec(1, 1, &"x".repeat(33)), 0).unwrap();
+    assert!(cache.cache_article(&mut store, &MockFetcher::new(), ArticleId(1), &ctl()).is_err());
+    assert!(store.latest_version(ArticleId(1)).unwrap().is_none());
+}
+
+#[test]
+fn content_gate_serializes_eviction_with_leasing_on_another_connection() {
+    let (dir, mut store, cache) = setup();
+    store.upsert_article(&rec(1, 1, "<p>safe</p>"), 0).unwrap();
+    cache.cache_article(&mut store, &MockFetcher::new(), ArticleId(1), &ctl()).unwrap();
+    let version = store.latest_version(ArticleId(1)).unwrap().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let cache_dir = dir.path().join("cache");
+    let start = Arc::new(std::sync::Barrier::new(2));
+    std::thread::scope(|scope| {
+        cache
+            .with_content_files(|| {
+                let start_thread = start.clone();
+                let worker = scope.spawn(move || {
+                    let mut other = Store::open(&db, "acct").unwrap();
+                    let evictor = Cache::new(&cache_dir, "acct", CacheConfig { budget_bytes: 0, ..Default::default() });
+                    start_thread.wait();
+                    evictor.evict_to_budget(&mut other).unwrap()
+                });
+                start.wait();
+                store.lease(ArticleId(1), version.version)?;
+                assert!(cache.version_path(ArticleId(1), version.version).is_file());
+                Ok(worker)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+    assert!(cache.version_path(ArticleId(1), version.version).is_file());
+    store.release_lease(ArticleId(1), version.version).unwrap();
+}
+
 fn png(w: u32, h: u32, color: [u8; 3]) -> Vec<u8> {
     let img = RgbImage::from_pixel(w, h, Rgb(color));
     let mut out = Vec::new();
@@ -480,7 +552,31 @@ fn leases_keep_the_version_a_reader_has_open() {
     assert_eq!(versions.len(), 2, "leased version kept alongside the new one");
     assert!(cache.version_path(ArticleId(1), v1.version).is_file());
     assert_ne!(versions[0].hash, versions[1].hash);
-    // Releasing the lease lets garbage collection drop it.
+    // A concurrent collector must wait for an export to select and lease its version.
+    store.release_lease(ArticleId(1), v1.version).unwrap();
+    let db = _d.path().join("db.sqlite");
+    let cache_dir = _d.path().join("cache");
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    std::thread::scope(|scope| {
+        cache
+            .with_content_files(|| {
+                let start = barrier.clone();
+                let worker = scope.spawn(move || {
+                    let mut other = Store::open(&db, "acct").unwrap();
+                    let collector = Cache::new(&cache_dir, "acct", CacheConfig::default());
+                    start.wait();
+                    collector.collect_garbage(&mut other, ArticleId(1)).unwrap();
+                });
+                barrier.wait();
+                store.lease(ArticleId(1), v1.version)?;
+                assert!(cache.version_path(ArticleId(1), v1.version).is_file());
+                Ok(worker)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+    assert!(cache.version_path(ArticleId(1), v1.version).is_file());
     store.release_lease(ArticleId(1), v1.version).unwrap();
     cache.collect_garbage(&mut store, ArticleId(1)).unwrap();
     assert_eq!(store.versions(ArticleId(1)).unwrap().len(), 1);
@@ -967,6 +1063,79 @@ fn teaser_setup(mode: Option<FullText>) -> (tempfile::TempDir, Store, Cache, Moc
 fn article_page() -> String {
     let para = "This is a long paragraph with enough words to look like genuine article content for the extractor. ".repeat(3);
     format!("<html><body><article><h1>T</h1><p>{para}</p><p>{para}</p></article></body></html>")
+}
+
+#[test]
+fn bounded_extraction_probe_rejects_url_amplification() {
+    let url = format!("https://blog.example/{}/", "a".repeat(300));
+    let para = "This is enough genuine article content for extraction. ".repeat(8);
+    let html = format!("<article><p>{para}</p>{}</article>", "<a href='x'>link</a>".repeat(10));
+    let fetcher = MockFetcher::new();
+    fetcher.ok_typed(&url, "text/html", &html);
+    let limits = PreparationLimits {
+        max_input_bytes: 100_000,
+        max_output_bytes: 100_000,
+        max_url_bytes: 8192,
+        max_url_work: 1000,
+        external_links: true,
+    };
+    assert!(matches!(
+        extract_original_bounded(&fetcher, &url, 0, &ImageLimits::default(), &AtomicBool::new(false), Some(limits)).unwrap(),
+        Extraction::Failed(_)
+    ));
+    assert!(matches!(
+        extract_original(&fetcher, &url, 0, &ImageLimits::default(), &AtomicBool::new(false)).unwrap(),
+        Extraction::Extracted { .. }
+    ));
+}
+
+#[test]
+fn oversized_extraction_falls_back_without_recording_gain() {
+    let (dir, mut store, _, fetcher) = teaser_setup(None);
+    let limits =
+        PreparationLimits { max_input_bytes: 300, max_output_bytes: 4096, max_url_bytes: 8192, max_url_work: 4096, external_links: true };
+    let cache = Cache::new(
+        &dir.path().join("bounded"),
+        "acct",
+        CacheConfig { extract_stubs: true, preparation_limits: Some(limits), ..Default::default() },
+    );
+    fetcher.ok_typed("https://blog.example/posts/1/", "text/html", &article_page());
+    cache.cache_article(&mut store, &fetcher, ArticleId(1), &ctl()).unwrap();
+    assert!(latest_html(&cache, &store, 1).contains("Short teaser"));
+    let ff = store.feed_full_text("feed/https://blog.example/rss").unwrap();
+    assert_eq!((ff.tries, ff.gains), (1, 0));
+    assert_eq!(store.article_full_text(ArticleId(1)).unwrap().0, ArticleFullText::Failed);
+}
+
+#[test]
+fn extracted_metadata_over_budget_falls_back_without_gain() {
+    let (dir, mut store, _, fetcher) = teaser_setup(None);
+    let record = store.article_record(ArticleId(1)).unwrap().unwrap();
+    let url = "https://blog.example/posts/1/";
+    let page = article_page();
+    let main = extract_main(&page).unwrap();
+    let meta = record.article_meta(None);
+    let actual = prepare_article(&main, Some(url), &meta, &AssetMap::new());
+    let probe = prepare_article(&main, Some(url), &ArticleMeta::default(), &AssetMap::new());
+    assert!(actual.html.len() > probe.html.len());
+    let limits = PreparationLimits {
+        max_input_bytes: 4096,
+        max_output_bytes: actual.html.len() - 1,
+        max_url_bytes: 8192,
+        max_url_work: 4096,
+        external_links: true,
+    };
+    assert!(prepare_article_bounded(&main, Some(url), &ArticleMeta::default(), &AssetMap::new(), limits).is_some());
+    let cache = Cache::new(
+        &dir.path().join("bounded-meta"),
+        "acct",
+        CacheConfig { extract_stubs: true, preparation_limits: Some(limits), ..Default::default() },
+    );
+    fetcher.ok_typed(url, "text/html", &page);
+    cache.cache_article(&mut store, &fetcher, ArticleId(1), &ctl()).unwrap();
+    assert!(latest_html(&cache, &store, 1).contains("Short teaser"));
+    let ff = store.feed_full_text("feed/https://blog.example/rss").unwrap();
+    assert_eq!((ff.tries, ff.gains), (1, 0));
 }
 
 #[test]

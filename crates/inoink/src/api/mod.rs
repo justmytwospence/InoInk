@@ -19,6 +19,8 @@ pub const MAX_BODY: usize = 16 * 1024 * 1024;
 /// Largest number of articles in one edit-tag request.
 pub const MAX_EDIT_IDS: usize = 250;
 
+const TOKEN_DURABILITY_WARNING: &str = "Authorization was refreshed, but the new credentials may not survive a restart.";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -176,10 +178,21 @@ impl ApiClient {
         }
         let new = auth::refresh(&self.inner.cfg, self.inner.transport.as_ref(), self.inner.clock.as_ref(), &cur.refresh_token)?;
         // Persist the (possibly rotated) refresh token before anything uses it.
-        self.inner.store.save(&new)?;
-        let access = new.access_token.clone();
-        *guard = Some(new);
-        Ok(access)
+        match self.inner.store.save(&new) {
+            Ok(()) => {
+                let access = new.access_token.clone();
+                *guard = Some(new);
+                Ok(access)
+            }
+            Err(Error::UnknownOutcome(_)) => {
+                // The atomic replacement is visible; only its durability is uncertain.
+                // Keep the rotated token so we don't ask OAuth to reuse the old one. Stop
+                // before dispatching the API request, so it can be retried without replay risk.
+                *guard = Some(new);
+                Err(Error::Retryable(TOKEN_DURABILITY_WARNING.into()))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn call(&self, zone: Zone, method: Method, path: &str, body: Option<Body>) -> Result<HttpResponse> {
@@ -289,6 +302,7 @@ impl ApiClient {
         let resp = result.map_err(|e| match e {
             e if callback_failed => e,
             Error::Offline | Error::NeedsAuthorization | Error::QuotaPaused { .. } if !dispatched => e,
+            Error::Retryable(ref message) if !dispatched && message == TOKEN_DURABILITY_WARNING => e,
             _ if !dispatched => Error::Retryable("Could not refresh authorization. Try again later.".into()),
             Error::Retryable(_) | Error::Data(_) if dispatched => {
                 Error::UnknownOutcome("The page may have been saved. Check Read later before trying again.".into())

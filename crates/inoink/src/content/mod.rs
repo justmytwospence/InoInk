@@ -146,7 +146,7 @@ pub fn asset_name(url: &str) -> String {
     crate::util::sha256_hex(url.as_bytes())[..32].to_string()
 }
 
-pub use sanitize::prepare_article;
+pub use sanitize::{prepare_article, prepare_article_bounded, PreparationLimits};
 
 /// Finds where a saved position lives in a new content version. `anchor` is a text snippet from
 /// the page the reader was on; the occurrence nearest to `old_offset` wins. Returns `None` when

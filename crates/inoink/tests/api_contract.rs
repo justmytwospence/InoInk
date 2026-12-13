@@ -5,6 +5,16 @@ use inoink::api::*;
 use inoink::error::Error;
 use inoink::model::*;
 use serde_json::json;
+use std::sync::Arc;
+
+#[test]
+fn id_page_rejects_more_than_one_thousand_refs() {
+    let refs = vec![json!({"id": "1", "timestampUsec": "1"}); 1000];
+    assert_eq!(types::parse_id_page(&json!({"itemRefs": refs})).unwrap().refs.len(), 1000);
+    let mut refs = vec![json!({"id": "1"}); 1000];
+    refs.push(json!({"id": "invalid"}));
+    assert!(matches!(types::parse_id_page(&json!({"itemRefs": refs})), Err(Error::Data(message)) if message == "too many itemRefs"));
+}
 
 #[test]
 fn save_web_page_contract_and_response_validation() {
@@ -535,6 +545,76 @@ fn expired_token_refreshes_once_before_the_request_and_persists_rotation() {
     let saved = h.tokens.saves.lock().unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].refresh_token, "ref2", "rotated refresh token is persisted");
+}
+
+// Simulate an atomic replacement whose first directory flush failed.
+#[derive(Default)]
+struct CommittedUnsynced(MemTokens);
+
+impl TokenStore for CommittedUnsynced {
+    fn load(&self) -> inoink::Result<Option<Tokens>> {
+        self.0.load()
+    }
+
+    fn save(&self, tokens: &Tokens) -> inoink::Result<()> {
+        self.0.save(tokens)?;
+        if self.0.saves.lock().unwrap().len() == 1 {
+            return Err(Error::UnknownOutcome("private storage details".into()));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn unsynced_rotation_warns_before_dispatch_and_keeps_the_rotated_tokens() {
+    for after_401 in [false, true] {
+        let mock = Mock::new();
+        let clock = FixedClock::new(1_000_000);
+        let store = Arc::new(CommittedUnsynced::default());
+        *store.0.tokens.lock().unwrap() = Some(tokens(if after_401 { clock.now() + 3600 } else { 0 }));
+        let cfg = AppConfig::new("cid", "secret", "http://localhost:8080/cb");
+        let token_url = cfg.token_url.clone();
+        let client = ApiClient::new(cfg, mock.clone(), clock.clone(), store.clone()).unwrap();
+
+        if after_401 {
+            mock.push(Ok(resp(401, "")));
+        }
+        mock.push_json(json!({"access_token": "acc2", "refresh_token": "ref2", "expires_in": 3600}));
+        let mut events = Vec::new();
+        let error = client
+            .save_web_page_with_dispatch("https://example.com", |state| {
+                events.push(state);
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::Retryable(message) if message.contains("may not survive a restart") && !message.contains("private"))
+        );
+        assert_eq!(events.as_slice(), if after_401 { &[true, false][..] } else { &[] });
+        let first_count = mock.count();
+        assert_eq!(first_count, if after_401 { 2 } else { 1 });
+        assert_eq!(mock.last().url, token_url);
+        assert_eq!(form_get(&mock.last(), "refresh_token"), vec!["ref"]);
+        assert_eq!(store.load().unwrap().unwrap().refresh_token, "ref2");
+
+        // The API request wasn't applied. A new attempt uses the rotated access token
+        // without reloading the store, refreshing again or trying another write to disk.
+        mock.push(Ok(resp(200, "/article/1")));
+        assert_eq!(client.save_web_page("https://example.com").unwrap(), ArticleId(1));
+        assert_eq!(mock.count(), first_count + 1);
+        assert!(mock.last().headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer acc2"));
+        assert_eq!(store.0.saves.lock().unwrap().len(), 1);
+
+        // Once the access token expires, the next legitimate refresh uses the new refresh token.
+        clock.advance(3600);
+        mock.push_json(json!({"access_token": "acc3", "refresh_token": "ref3", "expires_in": 3600}));
+        mock.push_json(json!({"tags": []}));
+        assert!(client.tags().unwrap().is_empty());
+        let reqs = mock.requests.lock().unwrap();
+        assert_eq!(reqs.len(), first_count + 3);
+        assert_eq!(reqs[first_count + 1].url, token_url);
+        assert_eq!(form_get(&reqs[first_count + 1], "refresh_token"), vec!["ref2"]);
+    }
 }
 
 #[test]

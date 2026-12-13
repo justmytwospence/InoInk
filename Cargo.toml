@@ -6,6 +6,7 @@ members = [
   "crates/emulator",
   "crates/inoink",
   "crates/inoink-cli",
+  "crates/inoink-crosspoint",
 ]
 
 [profile.release-minsized]

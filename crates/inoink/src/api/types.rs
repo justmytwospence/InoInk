@@ -187,7 +187,10 @@ pub struct IdPage {
 
 pub fn parse_id_page(v: &Value) -> Result<IdPage> {
     let refs = v["itemRefs"].as_array().ok_or_else(|| Error::Data("itemRefs missing".into()))?;
-    let mut out = Vec::new();
+    if refs.len() > 1000 {
+        return Err(Error::Data("too many itemRefs".into()));
+    }
+    let mut out = Vec::with_capacity(refs.len());
     for r in refs {
         let id = ArticleId::parse(r["id"].as_str().ok_or_else(|| Error::Data("itemRef has no id".into()))?)?;
         out.push(ItemRef {

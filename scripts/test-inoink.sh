@@ -6,9 +6,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 sh tests/preview-macos.sh
-cargo fmt -p inoink -p inoink-cli -- --check
-cargo test --locked -p inoink -p inoink-cli
-cargo clippy --locked -p inoink -p inoink-cli --all-targets -- -D warnings
+cargo fmt -p inoink -p inoink-cli -p inoink-crosspoint -- --check
+cargo test --locked -p inoink -p inoink-cli -p inoink-crosspoint
+cargo clippy --locked -p inoink -p inoink-cli -p inoink-crosspoint --all-targets -- -D warnings
 # Development tools: the device benchmark (its own workspace) and screen review.
 M=crates/inoink-bench/Cargo.toml
 cargo fmt --manifest-path "$M" -- --check
@@ -16,6 +16,7 @@ CARGO_TARGET_DIR=target/inoink-bench cargo test --locked --manifest-path "$M"
 CARGO_TARGET_DIR=target/inoink-bench cargo clippy --locked --manifest-path "$M" --all-targets -- -D warnings
 sh tests/kobo-bench.sh
 node --test scripts/review/review.test.mjs
+node --test contrib/crosspoint/inoink/plugin.test.mjs crates/inoink-crosspoint/tests/setup_browser.test.mjs
 scripts/container-run.sh cargo test --locked -p plato-core --tests
 scripts/container-run.sh cargo test --locked -p emulator -- --test-threads=1
 sh tests/package.sh "$@"
