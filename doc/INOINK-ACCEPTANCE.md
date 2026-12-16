@@ -248,6 +248,7 @@ that was merged.
 | Footer and link menus: Show, Group by, Sort by, Select and a link's host read as shaded bold headings; tapping one leaves the menu open | NOT RUN |
 | Reader top bar: a long title runs up to the first button before its ellipsis | NOT RUN |
 | The larger bookmark ribbon on a headline saves with a tap anywhere in the right strip, including near its left edge, without opening the article | NOT RUN |
+| Mark all read from a later page of the Newsfeed: the list returns to page 1 with the saved articles and the page count right away, before the refill arrives | NOT RUN |
 | Aa panel live drag: dragging size, line spacing and margins reflows the page above the panel without lag building up; ghosting during the drag is acceptable and gone after the release refresh; the first word of the page stays on it | NOT RUN |
 | Aa panel font picker shows every family in its own face; text preset cards show Aa in each font, apply with one tap, mark changes with an asterisk, Update and Save as new (keyboard) work and survive a restart | NOT RUN |
 | Wi-Fi icon in the top bar follows the connection (no popup) | NOT RUN |

@@ -657,8 +657,9 @@ impl InoInkHome {
         store.unread_unsaved_ids(&q, span, inoink::store::BULK_LIMIT).unwrap_or_default()
     }
 
-    /// Marks `ids` read (undoable) and reloads the list.
-    fn mark_read_now(&mut self, ids: Vec<ArticleId>, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
+    /// Marks `ids` read (undoable) and reloads the list: from its first page when `reset_page`
+    /// (the whole unread list was marked, so the pages it had are gone), else in place.
+    fn mark_read_now(&mut self, ids: Vec<ArticleId>, reset_page: bool, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         if ids.is_empty() {
             self.notify("Nothing to mark read", hub, rq, context);
             return;
@@ -666,7 +667,11 @@ impl InoInkHome {
         match apply_bulk_action(context, &ids, BulkAction::MarkRead) {
             Ok(_) => {
                 self.selecting = None;
-                self.load_page(hub, rq, context);
+                if reset_page {
+                    self.reset(hub, rq, context);
+                } else {
+                    self.load_page(hub, rq, context);
+                }
             }
             Err(m) => self.notify(&m, hub, rq, context),
         }
@@ -1408,11 +1413,12 @@ impl InoInkHome {
             }
             InoInkEntry::ConfirmMarkRead(span) => {
                 let ids = self.mark_read_ids(*span, context);
-                self.mark_read_now(ids, hub, rq, context);
+                let reset_page = *span == ListSpan::All && self.query(context, None, 0).unread_only;
+                self.mark_read_now(ids, reset_page, hub, rq, context);
             }
             InoInkEntry::MarkSeenRead => {
                 let ids = self.seen_unmarked(context);
-                self.mark_read_now(ids, hub, rq, context);
+                self.mark_read_now(ids, false, hub, rq, context);
             }
             InoInkEntry::ToggleSelected(id) => {
                 if let Some(sel) = self.selecting.as_mut() {

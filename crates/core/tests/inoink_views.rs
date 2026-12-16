@@ -807,6 +807,59 @@ fn has_dialog(home: &InoInkHome) -> bool {
 }
 
 #[test]
+fn mark_all_read_updates_the_page_count_at_once() {
+    let mut e = env();
+    for id in 100u64..170 {
+        e.context.inoink.store_mut().unwrap().upsert_article(&rec(id, id as i64 * 1_000_000, false), 0).unwrap();
+    }
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let (_, pages, _) = home.page_status();
+    assert!(pages >= 4, "{pages}");
+    send(&mut home, &mut e, Event::Page(CycleDir::Next));
+    send(&mut home, &mut e, Event::Page(CycleDir::Next));
+    assert_eq!(home.page_status().0, 3);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::MarkRead(ListSpan::All))));
+    let mut rq = RenderQueue::new();
+    home.handle_event(&Event::Select(EntryId::InoInk(InoInkEntry::ConfirmMarkRead(ListSpan::All))), &e.tx, &mut VecDeque::new(), &mut rq, &mut e.context);
+    // At once, before any word from the worker: the two saved articles on one page.
+    assert_eq!(rows(&home), vec![2, 1]);
+    assert_eq!((home.page_status().0, home.page_status().1), (1, 1));
+    let footer = *home.children()[6].rect();
+    assert!(rq.values().flatten().any(|(_, r)| *r == footer), "the footer, with its page number, is redrawn");
+    // A sync that brings nothing new leaves it as it is.
+    send(&mut home, &mut e, Event::Sync(inoink::runtime::Update::ArticlesChanged));
+    assert_eq!((home.page_status().0, home.page_status().1), (1, 1));
+    assert_eq!(rows(&home), vec![2, 1]);
+    // A refill that brings articles counts them.
+    for id in 200u64..270 {
+        e.context.inoink.store_mut().unwrap().upsert_article(&rec(id, id as i64 * 1_000_000, false), 0).unwrap();
+    }
+    send(&mut home, &mut e, Event::Sync(inoink::runtime::Update::ArticlesChanged));
+    assert_eq!(home.page_status().0, 1);
+    assert!(home.page_status().1 >= 3, "{:?}", home.page_status());
+}
+
+#[test]
+fn marking_part_of_the_list_read_keeps_the_page() {
+    let mut e = env();
+    for id in 100u64..140 {
+        e.context.inoink.store_mut().unwrap().upsert_article(&rec(id, id as i64 * 1_000_000, false), 0).unwrap();
+    }
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    send(&mut home, &mut e, Event::Page(CycleDir::Next));
+    let first = rows(&home)[0];
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::ConfirmMarkRead(ListSpan::From(ArticleId(first))))));
+    assert_eq!(home.page_status().0, 2, "a partial mark keeps the page (the saved articles are on it)");
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    assert!(rows(&home).len() > 2);
+    let last_shown = *rows(&home).last().unwrap();
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::ConfirmMarkRead(ListSpan::UpTo(ArticleId(last_shown))))));
+    assert_eq!(home.page_status().0, 1);
+}
+
+#[test]
 fn mark_all_read_asks_first_and_skips_saved() {
     let mut e = env();
     let mut rq = RenderQueue::new();
