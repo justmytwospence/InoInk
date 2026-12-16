@@ -938,6 +938,45 @@ fn comments_button_shows_count_and_article_return() {
 }
 
 #[test]
+fn the_reader_title_runs_up_to_the_first_button() {
+    use plato_core::font::{font_from_style, NORMAL_STYLE};
+    use plato_core::view::label::Label;
+    let mut e = env();
+    let dpi = plato_core::device::CURRENT_DEVICE.dpi;
+    let em = font_from_style(&mut e.context.fonts, &NORMAL_STYLE, dpi).em() as i32;
+    let bar_rect = Rectangle::new(Point::new(0, 0), Point::new(1264, 121));
+    for switch in [None, Some((DocKind::Article, Some(42)))] {
+        let probe = ArticleBar::new(bar_rect, ArticleId(42), String::new(), false, switch, &mut e.context);
+        let r = *probe.children().iter().filter_map(|c| c.downcast_ref::<Label>()).min_by_key(|l| l.rect().min.x).unwrap().rect();
+        let width = r.width() as i32;
+        // The longest title that fits with a quarter em to spare: it used to lose its end.
+        let mut fits = String::new();
+        for c in "Typography of a reading bar ".chars().cycle() {
+            let mut t = fits.clone();
+            t.push(c);
+            if font_from_style(&mut e.context.fonts, &NORMAL_STYLE, dpi).plan(&t, None, None).width > width - em / 4 {
+                break;
+            }
+            fits = t;
+        }
+        assert!(font_from_style(&mut e.context.fonts, &NORMAL_STYLE, dpi).plan(&fits, None, None).width > width - em, "{switch:?}: the probe needs the last em");
+        for (title, whole) in [(fits.clone(), true), (fits.repeat(3), false)] {
+            let bar = ArticleBar::new(bar_rect, ArticleId(42), title, false, switch, &mut e.context);
+            let label = bar.children().iter().filter_map(|c| c.downcast_ref::<Label>()).min_by_key(|l| l.rect().min.x).unwrap();
+            let mut fb = Pixmap::new(1264, 121, 1);
+            label.render(&mut fb, r, &mut e.context.fonts);
+            let inked = |x: i32| (r.min.y..r.max.y).any(|y| fb.get_pixel(x as u32, y as u32).gray() < 128);
+            let last = (r.min.x..r.max.x).rev().find(|&x| inked(x)).expect("ink");
+            assert!(last < r.max.x - em / 4 + 1, "{switch:?}: clear of the buttons");
+            // A longer title is cut at a word, with an ellipsis, still clear of the buttons.
+            if whole {
+                assert!(last > r.min.x + width - em, "{switch:?}: the whole title shows ({last})");
+            }
+        }
+    }
+}
+
+#[test]
 fn article_bar_layout_and_actions_with_or_without_comments() {
     use plato_core::view::{icon::Icon, label::Label};
 
@@ -1023,6 +1062,22 @@ fn headline_tap_opens_ribbon_tap_saves_hold_shows_the_menu() {
     assert!(matches!(bus.front(), Some(Event::OpenArticle(i)) if *i == id));
     let bus = run(Gest::HoldFingerShort(Point::new(400, 80), 0));
     assert!(matches!(bus.front(), Some(Event::ToggleBookMenu(..))));
+    // The save zone is 108 px wide at 300 dpi, along the whole row; a hold there still opens the menu.
+    let zone = (108.0 * f32::from(plato_core::device::CURRENT_DEVICE.dpi) / 300.0).round() as i32;
+    for y in [2, 80, 160] {
+        let bus = run(Gest::Tap(Point::new(rect.max.x - zone, y)));
+        assert!(matches!(bus.front(), Some(Event::ArticleAction(_, ArticleAction::ToggleStar))), "edge of the zone at {y}");
+    }
+    let bus = run(Gest::Tap(Point::new(rect.max.x - zone - 1, 80)));
+    assert!(matches!(bus.front(), Some(Event::OpenArticle(_))), "just left of it opens");
+    let bus = run(Gest::HoldFingerShort(Point::new(rect.max.x - 5, 80), 0));
+    assert!(matches!(bus.front(), Some(Event::ToggleBookMenu(..))));
+    // In selection mode the whole row ticks.
+    let item = e.context.inoink.store().unwrap().query_articles(&ArticleQuery { collection: Some(Collection::All), limit: 1, ..Default::default() }).unwrap().items[0].clone();
+    let mut select = ArticleRow::new(rect, item, 0, RowMode::Select, false, plato_core::view::inoink::row::RowLook::default());
+    let mut bus = VecDeque::new();
+    select.handle_event(&Event::Gesture(Gest::Tap(Point::new(rect.max.x - 5, 80))), &e.tx, &mut bus, &mut RenderQueue::new(), &mut e.context);
+    assert!(matches!(bus.front(), Some(Event::Select(EntryId::InoInk(InoInkEntry::ToggleSelected(_))))));
 }
 
 #[test]
@@ -1986,6 +2041,31 @@ fn home_footer_slots_and_selection_remain_disjoint() {
     assert_eq!(home.children()[6].children().len(), 7, "five actions and edge arrows");
     send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
     assert!(home.selected_articles().is_none(), "top Close leaves selection");
+}
+
+#[test]
+fn menu_headers_are_set_apart_and_inert() {
+    use plato_core::view::menu_entry::MenuEntry;
+    let mut e = env();
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let near = Rectangle::new(Point::new(400, 1580), Point::new(700, 1680));
+    for id in [ViewId::FilterMenu, ViewId::GroupMenu, ViewId::SortMenu] {
+        send(&mut home, &mut e, Event::ToggleNear(id, near));
+        let menu = &home.children()[locate_by_id(&home, id).expect("menu")];
+        let entries: Vec<(Rectangle, EntryKind)> = menu.children().iter().filter_map(|c| c.downcast_ref::<MenuEntry>()).map(|m| (*m.rect(), m.kind().clone())).collect();
+        let (header, _) = entries.iter().find(|(_, k)| matches!(k, EntryKind::Header(_))).expect("a header").clone();
+        assert!(!entries.iter().any(|(_, k)| matches!(k, EntryKind::Message(..))), "{id:?}: no plain messages");
+        for evt in [Event::Gesture(Gest::Tap(header.center())), Event::Gesture(Gest::HoldFingerShort(header.center(), 0))] {
+            let mut bus = VecDeque::new();
+            plato_core::view::handle_event(&mut home, &evt, &e.tx, &mut bus, &mut RenderQueue::new(), &mut e.context);
+            assert!(bus.is_empty(), "{id:?}: {bus:?}");
+            assert!(locate_by_id(&home, id).is_some(), "{id:?}: the menu stays");
+        }
+        while e.rx.try_recv().is_ok() {}
+        send(&mut home, &mut e, Event::ToggleNear(id, near));
+        assert!(locate_by_id(&home, id).is_none());
+    }
 }
 
 #[test]

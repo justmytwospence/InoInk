@@ -989,7 +989,7 @@ fn link_menu_entries_keep_the_requested_url() {
     use plato_core::view::EntryKind;
     let url = "https://linked.example/path?q=1#part";
     let entries = link_menu_entries(url, true);
-    assert!(matches!(&entries[0], EntryKind::Message(host, None) if host == "linked.example"));
+    assert!(matches!(&entries[0], EntryKind::Header(host) if host == "linked.example"));
     let expected = [
         ("Open in reading view", InoInkEntry::OpenLink(url.into())),
         ("Show QR code", InoInkEntry::ShowQr(url.into())),

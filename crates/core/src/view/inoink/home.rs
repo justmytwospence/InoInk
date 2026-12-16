@@ -1720,7 +1720,7 @@ impl View for InoInkHome {
             Event::ToggleNear(ViewId::SortMenu, rect) if self.selecting.is_some() => {
                 let sel = |label: &str, p: SelectPreset| EntryKind::Command(label.to_string(), EntryId::InoInk(InoInkEntry::Select(p)));
                 let mut entries = vec![
-                    EntryKind::Message("Select".to_string(), None),
+                    EntryKind::Header("Select".to_string()),
                     sel("Add this page", SelectPreset::Page),
                     sel("Whole list", SelectPreset::List),
                     sel("Seen, not saved", SelectPreset::SeenUnmarked),
@@ -1733,7 +1733,7 @@ impl View for InoInkHome {
             }
             Event::ToggleNear(ViewId::SortMenu, rect) if self.showing_cats => {
                 let current = context.inoink.category_sort();
-                let mut entries = vec![EntryKind::Message("Sort by".to_string(), None)];
+                let mut entries = vec![EntryKind::Header("Sort by".to_string())];
                 for &s in context.inoink.category_sorts() {
                     entries.push(EntryKind::RadioButton(s.label().to_string(), EntryId::InoInk(InoInkEntry::CategorySort(s)), s == current));
                 }
@@ -1749,12 +1749,12 @@ impl View for InoInkHome {
                 let mut entries = Vec::new();
                 match id {
                     ViewId::FilterMenu => {
-                        entries.push(EntryKind::Message("Show".to_string(), None));
+                        entries.push(EntryKind::Header("Show".to_string()));
                         entries.push(EntryKind::RadioButton("Unread only".to_string(), EntryId::InoInk(InoInkEntry::UnreadOnly(true)), stored.unread_only));
                         entries.push(EntryKind::RadioButton("All articles".to_string(), EntryId::InoInk(InoInkEntry::UnreadOnly(false)), !stored.unread_only));
                     }
                     ViewId::GroupMenu => {
-                        entries.push(EntryKind::Message("Group by".to_string(), None));
+                        entries.push(EntryKind::Header("Group by".to_string()));
                         let groups: &[ArticleGroup] = if read_later {
                             &ArticleGroup::READ_LATER
                         } else if saved_list {
@@ -1770,7 +1770,7 @@ impl View for InoInkHome {
                         }
                     }
                     _ => {
-                        entries.push(EntryKind::Message("Sort by".to_string(), None));
+                        entries.push(EntryKind::Header("Sort by".to_string()));
                         let sorts: &[ArticleSort] = if saved_list { &ArticleSort::SAVED } else { &ArticleSort::FEEDS };
                         // A stored legacy "Saved" sort shows as Newest.
                         let current = shown.sort;

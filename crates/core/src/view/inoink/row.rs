@@ -58,11 +58,16 @@ pub enum RowMode {
 }
 
 /// Width of the zone at the right edge whose tap saves or unsaves (at 300 dpi).
-const SAVE_ZONE: f32 = 96.0;
+const SAVE_ZONE: f32 = 108.0;
 
 impl ArticleRow {
+    /// Where the save zone begins: the headline's text stops short of it.
+    fn save_zone_x(&self) -> i32 {
+        self.rect.max.x - scale_by_dpi(SAVE_ZONE, CURRENT_DEVICE.dpi) as i32
+    }
+
     fn in_save_zone(&self, p: Point) -> bool {
-        p.x >= self.rect.max.x - scale_by_dpi(SAVE_ZONE, CURRENT_DEVICE.dpi) as i32
+        p.x >= self.save_zone_x()
     }
 
     pub fn new(rect: Rectangle, item: ArticleSummary, index: usize, mode: RowMode, selected: bool, look: RowLook) -> ArticleRow {
@@ -274,7 +279,7 @@ impl View for ArticleRow {
         // The right column holds the saved mark (beside the title) above the offline mark (beside
         // the meta line); the text starts at the left padding.
         let r = (mxh / 2).max(4);
-        let (half_w, half_h) = ((mxh * 2 / 3).max(4), (mxh * 6 / 5).max(6));
+        let (half_w, half_h) = ((mxh * 4 / 5).max(5), (mxh * 5 / 4).max(6));
         let col_half = half_w.max(r);
         let col_x = self.rect.max.x - padding - col_half;
         // In selection mode a check box column comes first and the text moves right.
@@ -283,7 +288,7 @@ impl View for ArticleRow {
         let inset = if select { box_side + padding / 2 } else { 0 };
         let start_x = self.rect.min.x + padding + inset;
         let full_w = self.rect.width() as i32 - 2 * padding - inset;
-        let text_w = full_w - 2 * col_half - padding / 2;
+        let text_w = (full_w - 2 * col_half - padding / 2).min(self.save_zone_x() - start_x);
 
         // Title: one or two lines.
         let (plan, second) = {

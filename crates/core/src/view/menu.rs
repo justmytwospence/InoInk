@@ -1,6 +1,6 @@
 use std::thread;
 use crate::device::CURRENT_DEVICE;
-use crate::font::{Fonts, font_from_style, NORMAL_STYLE};
+use crate::font::{Fonts, font_from_style, NORMAL_STYLE, TITLE_STYLE};
 use crate::geom::{Point, Rectangle, CornerSpec, BorderSpec, small_half, big_half};
 use crate::gesture::GestureEvent;
 use crate::unit::scale_by_dpi;
@@ -46,7 +46,8 @@ fn entry_text_width(fonts: &mut Fonts, entry: &EntryKind, dpi: u16) -> i32 {
             return face.plan(text, None, None).width;
         }
     }
-    font_from_style(fonts, &NORMAL_STYLE, dpi).plan(entry.text(), None, None).width
+    let style = if matches!(entry, EntryKind::Header(_)) { &TITLE_STYLE } else { &NORMAL_STYLE };
+    font_from_style(fonts, style, dpi).plan(entry.text(), None, None).width
 }
 
 impl Menu {

@@ -455,7 +455,7 @@ pub(crate) fn link_host(url: &str) -> String {
 pub fn link_menu_entries(url: &str, offer_open: bool) -> Vec<crate::view::EntryKind> {
     use crate::view::{EntryId, EntryKind};
     let entry = |i| EntryId::InoInk(i);
-    let mut entries = vec![EntryKind::Message(link_host(url), None)];
+    let mut entries = vec![EntryKind::Header(link_host(url))];
     if offer_open {
         entries.push(EntryKind::Command("Open in reading view".into(), entry(InoInkEntry::OpenLink(url.into()))));
     }
