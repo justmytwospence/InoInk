@@ -1,4 +1,4 @@
-//! The pickers of the two sections: the Newsfeed, folders and monitoring feeds; Read later, the
+//! The pickers: Browse's folders (with monitoring feeds) or feeds; Saved's Read later, the
 //! Archive, Web pages, Annotations and tags.
 
 use crate::color::{BLACK, GRAY03, TEXT_INVERTED_HARD, TEXT_NORMAL};
@@ -9,7 +9,7 @@ use crate::framebuffer::{Framebuffer, UpdateMode};
 use crate::geom::{Point, Rectangle};
 use crate::gesture::GestureEvent;
 use crate::view::inoink::actions::InoInkEntry;
-use crate::view::inoink::state::Tab;
+use crate::view::inoink::state::{Directory, Tab};
 use crate::view::{Bus, EntryId, Event, Hub, Id, RenderData, RenderQueue, View, ID_FEEDER};
 use inoink::model::*;
 
@@ -20,42 +20,40 @@ pub enum CategoryItem {
     Entry { label: String, count: usize, target: Collection },
 }
 
-/// Everything a section's picker lists, its default view first. Feeds: the Newsfeed, the folders
-/// in the chosen order, then the monitoring feeds. Saved: Read later, the Archive, Web pages and
-/// Annotations, then the tags A-Z. Sections with nothing in them are left out.
-pub fn category_items(context: &Context, tab: Tab) -> Vec<CategoryItem> {
+/// Everything a section's picker lists. Browse: the folders in the chosen order then the
+/// monitoring feeds, or every feed (narrowed to names containing `filter`). Saved: Read later,
+/// the Archive, Web pages and Annotations, then the tags A-Z. The Newsfeed has no picker.
+/// Sections with nothing in them are left out.
+pub fn category_items(context: &Context, tab: Tab, filter: Option<&str>) -> inoink::Result<Vec<CategoryItem>> {
     let mut items = Vec::new();
-    let Some(store) = context.inoink.store() else { return items };
-    let tags = store.tags().unwrap_or_default();
+    let Some(store) = context.inoink.store() else { return Ok(items) };
     let count = |c: Collection, unread: bool| {
         store.count_articles(&ArticleQuery { collection: Some(c), unread_only: unread, ..Default::default() }).unwrap_or(0)
     };
-    match tab {
-        Tab::Feeds => {
-            items.push(CategoryItem::Entry { label: "Newsfeed".into(), count: count(Collection::All, true), target: Collection::All });
-            let sort = context.inoink.category_sort();
-            let counts = store.unread_by_folder().unwrap_or_default();
+    let sort = context.inoink.category_sort();
+    let order = |list: &mut Vec<(String, usize)>| match sort {
+        CategorySort::Inoreader => {}
+        CategorySort::Name => list.sort_by_key(|(f, _)| f.to_lowercase()),
+        // Stable: ties keep the previous order.
+        CategorySort::MostUnread => list.sort_by(|a, b| b.1.cmp(&a.1)),
+    };
+    match (tab, context.inoink.directory) {
+        (Tab::Newsfeed, _) => {}
+        (Tab::Browse, Directory::Folders) => {
+            let counts = store.unread_by_folder()?;
             let mut folders: Vec<(String, usize)> = store
-                .folders_in_order()
-                .unwrap_or_default()
+                .folders_in_order()?
                 .into_iter()
                 .map(|f| {
                     let n = counts.get(&f).copied().unwrap_or(0);
                     (f, n)
                 })
                 .collect();
-            match sort {
-                CategorySort::Inoreader => {}
-                CategorySort::Name => folders.sort_by_key(|(f, _)| f.to_lowercase()),
-                // Stable: ties keep Inoreader's order.
-                CategorySort::MostUnread => folders.sort_by(|a, b| b.1.cmp(&a.1)),
+            order(&mut folders);
+            for (f, count) in folders {
+                items.push(CategoryItem::Entry { label: f.clone(), count, target: Collection::Folder(f) });
             }
-            if !folders.is_empty() {
-                items.push(CategoryItem::Header("Folders".into()));
-                for (f, count) in folders {
-                    items.push(CategoryItem::Entry { label: f.clone(), count, target: Collection::Folder(f) });
-                }
-            }
+            let tags = store.tags()?;
             let monitoring: Vec<&inoink::store::TagInfo> = tags.iter().filter(|t| t.kind == "active_search").collect();
             if !monitoring.is_empty() {
                 items.push(CategoryItem::Header("Monitoring feeds".into()));
@@ -65,7 +63,22 @@ pub fn category_items(context: &Context, tab: Tab) -> Vec<CategoryItem> {
                 }
             }
         }
-        Tab::Saved => {
+        (Tab::Browse, Directory::Feeds) => {
+            let needle = filter.map(|f| f.trim().to_lowercase()).filter(|f| !f.is_empty());
+            let mut feeds = store.feed_directory()?;
+            if let Some(n) = &needle {
+                feeds.retain(|(_, name, _)| name.to_lowercase().contains(n.as_str()));
+            }
+            if sort == CategorySort::MostUnread {
+                // Stable: ties stay A-Z.
+                feeds.sort_by(|a, b| b.2.cmp(&a.2));
+            }
+            for (id, label, count) in feeds {
+                items.push(CategoryItem::Entry { label, count, target: Collection::Feed(id) });
+            }
+        }
+        (Tab::Saved, _) => {
+            let tags = store.tags()?;
             items.push(CategoryItem::Entry { label: "Read later".into(), count: count(Collection::Starred, false), target: Collection::Starred });
             items.push(CategoryItem::Entry { label: "Archive".into(), count: 0, target: Collection::Archived });
             items.push(CategoryItem::Entry { label: "Web pages".into(), count: 0, target: Collection::SavedPages });
@@ -81,7 +94,7 @@ pub fn category_items(context: &Context, tab: Tab) -> Vec<CategoryItem> {
             }
         }
     }
-    items
+    Ok(items)
 }
 
 /// A tappable category: its name, and the number of unread articles on the device when known.

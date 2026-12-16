@@ -93,6 +93,55 @@ fn unread_by_folder_counts_only_unread() {
 }
 
 #[test]
+fn feed_directory_counts_distinct_subscriptions() {
+    let mut s = store();
+    let sub = |feed: &str, title: &str, folders: &[&str]| Subscription {
+        id: format!("feed/{feed}"),
+        title: title.into(),
+        url: feed.into(),
+        html_url: String::new(),
+        sort_id: String::new(),
+        first_item_usec: 0,
+        folders: folders.iter().map(|f| f.to_string()).collect(),
+    };
+    // a: two folders; b: none; c and d share a title; e: no title and no articles.
+    s.replace_subscriptions(&[
+        sub("a", "Same", &["News", "Tech"]),
+        sub("b", "beta", &[]),
+        sub("c", "Same", &["News"]),
+        sub("e", "  ", &[]),
+    ])
+    .unwrap();
+    s.upsert_article(&rec(5, 50, "c", &[]), 0).unwrap();
+    let dir = s.feed_directory().unwrap();
+    let rows: Vec<(&str, &str, usize)> = dir.iter().map(|(id, n, c)| (id.as_str(), n.as_str(), *c)).collect();
+    assert_eq!(rows, vec![("feed/b", "beta", 1), ("feed/e", "e", 0), ("feed/a", "Same", 1), ("feed/c", "Same", 1)]);
+    for (id, _, n) in &dir {
+        let q = ArticleQuery { collection: Some(Collection::Feed(id.clone())), unread_only: true, ..Default::default() };
+        assert_eq!(s.count_articles(&q).unwrap(), *n, "{id:?}");
+    }
+    // A local read intent counts at once; undoing it counts again.
+    s.apply_intent(ArticleId(3), &Membership::Read, true).unwrap();
+    assert_eq!(s.feed_directory().unwrap()[0].2, 0);
+    s.apply_intent(ArticleId(3), &Membership::Read, false).unwrap();
+    assert_eq!(s.feed_directory().unwrap()[0].2, 1);
+    // Another account sees none of them.
+    assert!(Store::open_in_memory("other").unwrap().feed_directory().unwrap().is_empty());
+    // One subscription by id, with its folders.
+    assert_eq!(s.subscription("feed/a").unwrap().unwrap().folders, vec!["News", "Tech"]);
+    assert!(s.subscription("feed/missing").unwrap().is_none());
+}
+
+#[test]
+fn feed_stream_is_only_a_named_feed() {
+    let r = |o: &str| ArticleRecord { origin_stream: o.into(), ..Default::default() };
+    assert_eq!(r("feed/https://x.example/rss").feed_stream(), Some(StreamId("feed/https://x.example/rss".into())));
+    for o in ["", "feed/", "feed/  ", "user/-/label/Tech", "https://x.example"] {
+        assert_eq!(r(o).feed_stream(), None, "{o:?}");
+    }
+}
+
+#[test]
 fn folders_follow_root_ordering_then_alphabetical() {
     let mut s = store();
     let tag = |n: &str, sid: &str| TagInfo { id: format!("user/-/label/{n}"), kind: "folder".into(), sort_id: sid.into() };

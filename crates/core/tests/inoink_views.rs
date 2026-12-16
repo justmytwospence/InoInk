@@ -174,7 +174,7 @@ fn sandbox_actions_persist_locally_and_sync_stays_offline() {
 #[test]
 fn opens_on_the_newsfeed_with_unread_only() {
     let mut e = env();
-    assert_eq!(e.context.inoink.tab, Tab::Feeds);
+    assert_eq!(e.context.inoink.tab, Tab::Newsfeed);
     let mut rq = RenderQueue::new();
     let home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
     assert_eq!(rows(&home), vec![4, 3, 2, 1], "every article is unread; newest first");
@@ -187,9 +187,16 @@ fn tab_and_category_are_remembered() {
     e.context.inoink.open_collection(Collection::Folder("X".into()));
     drop(e.context.inoink.store.take());
     let s = Store::open(&e.context.inoink.data_dir.join("inoink.db"), "local").unwrap();
-    assert!(s.get_meta("ui_tab").unwrap().unwrap().contains("Feeds"));
+    assert!(s.get_meta("ui_tab").unwrap().unwrap().contains("Browse"));
     assert!(s.get_meta("ui_collection").unwrap().unwrap().contains("Folder"));
     assert_eq!(s.get_meta("ui_picker").unwrap().as_deref(), Some("0"));
+    drop(s);
+    // Reopened: the folder's list in Browse, whose Back leads to the folders.
+    let mut e2 = InoInk::open(&e.context.settings.inoink, e.tx.clone(), false).unwrap();
+    assert_eq!((e2.tab, e2.collection.clone(), e2.show_categories), (Tab::Browse, Collection::Folder("X".into()), false));
+    e2.set_directory(plato_core::view::inoink::state::Directory::Feeds);
+    let e3 = InoInk::open(&e.context.settings.inoink, e.tx.clone(), false).unwrap();
+    assert_eq!((e3.tab, e3.show_categories, e3.directory), (Tab::Browse, true, plato_core::view::inoink::state::Directory::Feeds));
 }
 
 #[test]
@@ -259,13 +266,13 @@ fn categories_list_folders_in_inoreader_order() {
         st.replace_tags(&[tag("Alpha", "00000001"), tag("Beta", "00000002")]).unwrap();
         st.set_stream_order(STATE_ROOT, "0000000200000001").unwrap();
     }
-    e.context.inoink.toggle_picker();
+    e.context.inoink.set_tab(Tab::Browse);
     let mut rq = RenderQueue::new();
     let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
     let labels = home.category_labels();
-    assert_eq!(&labels[..4], &["Newsfeed", "Folders", "Beta", "Alpha"]);
+    assert_eq!(&labels[..2], &["Beta", "Alpha"]);
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::CategorySort(CategorySort::Name))));
-    assert_eq!(&home.category_labels()[..4], &["Newsfeed", "Folders", "Alpha", "Beta"]);
+    assert_eq!(&home.category_labels()[..2], &["Alpha", "Beta"]);
     assert_eq!(e.context.inoink.category_sort(), CategorySort::Name, "the choice is remembered");
 }
 
@@ -694,7 +701,7 @@ fn grouped_list_pages_are_counted_exactly() {
 #[test]
 fn categories_show_their_page_count() {
     let mut e = env();
-    e.context.inoink.toggle_picker();
+    e.context.inoink.set_tab(Tab::Browse);
     let mut rq = RenderQueue::new();
     let home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
     assert_eq!(home.page_status(), (1, 1, false));
@@ -1573,7 +1580,7 @@ fn set_tags(e: &mut Env, tags: &[(&str, &str)]) {
 #[test]
 fn tabs_mirror_inoreader() {
     use plato_core::view::inoink::tab_bar::TABS;
-    assert_eq!(TABS, [Tab::Feeds, Tab::Saved]);
+    assert_eq!(TABS, [Tab::Newsfeed, Tab::Browse, Tab::Saved]);
 }
 
 #[test]
@@ -1588,15 +1595,122 @@ fn saved_picker_lists_read_later_archive_and_tags() {
 }
 
 #[test]
-fn feeds_picker_lists_newsfeed_folders_then_monitoring_feeds() {
+fn browse_lists_folders_then_monitoring_feeds() {
     let mut e = env();
     set_tags(&mut e, &[("Tech", "folder"), ("rust", "active_search")]);
-    e.context.inoink.toggle_picker();
+    e.context.inoink.set_tab(Tab::Browse);
     let mut rq = RenderQueue::new();
     let home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
-    let labels = home.category_labels();
-    assert_eq!(&labels[..2], &["Newsfeed", "Folders"]);
-    assert_eq!(&labels[labels.len() - 2..], &["Monitoring feeds".to_string(), "rust".to_string()]);
+    assert_eq!(home.category_labels(), vec!["Tech", "Monitoring feeds", "rust"]);
+    assert_eq!(chip_labels(&home), Some(vec!["Folders".to_string(), "Feeds".to_string()]));
+}
+
+fn subscribe(e: &mut Env, feeds: &[(&str, &str, &[&str])]) {
+    let subs: Vec<inoink::store::Subscription> = feeds
+        .iter()
+        .map(|(id, title, folders)| inoink::store::Subscription {
+            id: id.to_string(),
+            title: title.to_string(),
+            url: String::new(),
+            html_url: String::new(),
+            sort_id: String::new(),
+            first_item_usec: 0,
+            folders: folders.iter().map(|f| f.to_string()).collect(),
+        })
+        .collect();
+    e.context.inoink.store_mut().unwrap().replace_subscriptions(&subs).unwrap();
+}
+
+#[test]
+fn feeds_directory_lists_sorts_and_filters_every_subscription() {
+    use plato_core::view::inoink::state::Directory;
+    let mut e = env();
+    // x has the four fixture articles; b and c none; c is in two folders and listed once.
+    subscribe(&mut e, &[("feed/https://x.example/rss", "Xylophone", &[]), ("feed/b", "beta", &["Tech"]), ("feed/c", "Alpha", &["Tech", "News"])]);
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Browse))));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Directory(Directory::Feeds))));
+    assert_eq!(home.category_labels(), vec!["Alpha", "beta", "Xylophone"], "A-Z by default");
+    assert_eq!(chip_labels(&home), Some(vec!["Folders".to_string(), "Feeds".to_string()]));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::CategorySort(CategorySort::MostUnread))));
+    assert_eq!(home.category_labels(), vec!["Xylophone", "Alpha", "beta"], "ties stay A-Z");
+    // Each directory keeps its own order.
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Directory(Directory::Folders))));
+    assert_eq!(e.context.inoink.category_sort(), CategorySort::Inoreader);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Directory(Directory::Feeds))));
+    assert_eq!(e.context.inoink.category_sort(), CategorySort::MostUnread);
+    // Search narrows the feeds by name; Back clears it before leaving.
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert!(locate_by_id(&home, ViewId::PromptDialog).is_some());
+    send(&mut home, &mut e, Event::Submit(ViewId::PromptInput, "  ALP ".into()));
+    assert_eq!(home.category_labels(), vec!["Alpha"]);
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert_eq!(home.category_labels().len(), 3, "Back clears the search");
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    send(&mut home, &mut e, Event::Submit(ViewId::PromptInput, "zzz".into()));
+    assert!(home.category_labels().is_empty());
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert_eq!(home.category_labels().len(), 3);
+    assert!(e.context.inoink.show_categories);
+    // A feed opens its own list.
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Feed(StreamId::new("feed/https://x.example/rss"))))));
+    assert_eq!(rows(&home), vec![4, 3, 2, 1]);
+}
+
+#[test]
+fn feeds_directory_is_empty_before_the_first_sync() {
+    use plato_core::view::inoink::state::Directory;
+    let mut e = env();
+    e.context.inoink.set_directory(Directory::Feeds);
+    let mut rq = RenderQueue::new();
+    let home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    assert!(home.category_labels().is_empty());
+    assert_eq!(chip_labels(&home), Some(vec!["Folders".to_string(), "Feeds".to_string()]), "the switch stays");
+}
+
+#[test]
+fn back_returns_to_the_same_directory_page() {
+    use plato_core::view::inoink::state::Directory;
+    let mut e = env();
+    let many: Vec<(String, String)> = (0..40).map(|i| (format!("feed/f{i:02}"), format!("Feed {i:02}"))).collect();
+    let feeds: Vec<(&str, &str, &[&str])> = many.iter().map(|(id, t)| (id.as_str(), t.as_str(), &[][..])).collect();
+    subscribe(&mut e, &feeds);
+    e.context.inoink.set_directory(Directory::Feeds);
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let (_, pages, _) = home.page_status();
+    assert!(pages > 2, "{pages}");
+    send(&mut home, &mut e, Event::Page(CycleDir::Next));
+    let first = home.category_labels()[0].clone();
+    assert_eq!(home.page_status().0, 2);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Feed(StreamId::new("feed/f20"))))));
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert_eq!(home.page_status().0, 2);
+    assert_eq!(home.category_labels()[0], first);
+}
+
+#[test]
+fn a_held_headline_goes_to_its_feed() {
+    let mut e = env();
+    let mut r = rec(7, 700_000_000, false);
+    r.origin_stream = "user/-/label/Saved".into();
+    e.context.inoink.store_mut().unwrap().upsert_article(&r, 0).unwrap();
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let cmds = menu_commands(&home, &e, 3);
+    let at = cmds.iter().position(|c| c == "Go to feed").expect("Go to feed");
+    assert_eq!(cmds[at + 1], "Details");
+    assert!(!menu_commands(&home, &e, 7).contains(&"Go to feed".to_string()), "no feed, no shortcut");
+    let item = e.context.inoink.store().unwrap().query_articles(&ArticleQuery { collection: Some(Collection::All), limit: 10, ..Default::default() }).unwrap().items.into_iter().find(|i| i.id.0 == 3).unwrap();
+    let go = home.row_menu_entries(&item, &e.context).into_iter().find_map(|k| match k {
+        EntryKind::Command(l, EntryId::InoInk(entry)) if l == "Go to feed" => Some(entry),
+        _ => None,
+    });
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(go.unwrap())));
+    assert_eq!(e.context.inoink.tab, Tab::Browse);
+    assert_eq!(e.context.inoink.collection, Collection::Feed(StreamId::new("feed/https://x.example/rss")));
+    assert!(!e.context.inoink.store().unwrap().effective(ArticleId(3), &Membership::Read).unwrap(), "going there reads nothing");
 }
 
 #[test]
@@ -1623,22 +1737,55 @@ fn archive_view_lists_archived_articles_and_read_later_drops_them() {
     assert_eq!(e.context.inoink.tab, Tab::Saved);
     assert_eq!(e.context.inoink.collection, Collection::Archived);
     assert_eq!(rows(&home), vec![1]);
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Newsfeed))));
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Saved))));
     assert_eq!(rows(&home), vec![2]);
 }
 
 #[test]
-fn tapping_the_active_tab_toggles_its_picker() {
+fn tapping_the_active_tab_toggles_only_saveds_picker() {
     let mut e = env();
     let mut rq = RenderQueue::new();
     let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
-    assert!(e.context.inoink.show_categories);
-    assert_eq!(home.category_labels()[0], "Newsfeed");
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
+    let tap = |home: &mut InoInkHome, e: &mut Env, t: Tab| send(home, e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(t))));
+    // The Newsfeed has no picker.
+    tap(&mut home, &mut e, Tab::Newsfeed);
     assert!(!e.context.inoink.show_categories);
     assert_eq!(rows(&home), vec![4, 3, 2, 1]);
+    // Browse opens on its directory and stays there.
+    tap(&mut home, &mut e, Tab::Browse);
+    assert!(e.context.inoink.show_categories);
+    tap(&mut home, &mut e, Tab::Browse);
+    assert!(e.context.inoink.show_categories);
+    // From a list, Browse goes back to the directory.
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Folder("X".into())))));
+    assert!(!e.context.inoink.show_categories);
+    tap(&mut home, &mut e, Tab::Browse);
+    assert!(e.context.inoink.show_categories);
+    // Saved toggles its picker.
+    tap(&mut home, &mut e, Tab::Saved);
+    assert!(!e.context.inoink.show_categories);
+    tap(&mut home, &mut e, Tab::Saved);
+    assert!(e.context.inoink.show_categories);
+    tap(&mut home, &mut e, Tab::Saved);
+    assert!(!e.context.inoink.show_categories);
+}
+
+#[test]
+fn the_three_tabs_answer_their_own_cells() {
+    use plato_core::view::inoink::tab_bar::TabBar;
+    let mut e = env();
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let bar = *home.children()[2].rect();
+    assert!(home.children()[2].downcast_ref::<TabBar>().is_some());
+    let w = bar.width() as i32;
+    for (i, t) in [(1, Tab::Browse), (2, Tab::Saved), (0, Tab::Newsfeed)] {
+        let x = bar.min.x + w * (2 * i + 1) / 6;
+        let mut bus = VecDeque::new();
+        plato_core::view::handle_event(&mut home, &Event::Gesture(GestureEvent::Tap(Point::new(x, bar.center().y))), &e.tx, &mut bus, &mut RenderQueue::new(), &mut e.context);
+        assert_eq!(e.context.inoink.tab, t, "cell {i}");
+    }
 }
 
 #[test]
@@ -1647,7 +1794,7 @@ fn tapping_the_other_tab_opens_its_default_view() {
     e.context.inoink.open_collection(Collection::Archived);
     let mut rq = RenderQueue::new();
     let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Newsfeed))));
     assert_eq!(e.context.inoink.collection, Collection::All);
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Saved))));
     assert_eq!(e.context.inoink.collection, Collection::Starred);
@@ -1659,32 +1806,37 @@ fn active_tab_names_the_view() {
     let mut e = env();
     let mut rq = RenderQueue::new();
     let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
-    assert_eq!(home.tab_labels(), vec!["Newsfeed (4) \u{25be}", "Read later (2)"]);
+    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Browse", "Read later (2)"]);
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Archived))));
-    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Archive \u{25be}"]);
+    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Browse", "Archive \u{25be}"]);
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Tag("A very long tag name indeed".into())))));
-    assert_eq!(home.tab_labels()[1], "A very long tag n\u{2026} \u{25be}");
+    assert_eq!(home.tab_labels()[2], "A very long tag n\u{2026} \u{25be}");
     // The picker names the section, so its first row is the only "Read later".
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Saved))));
     assert!(e.context.inoink.show_categories);
-    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Saved \u{25be}"]);
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
-    assert_eq!(home.tab_labels(), vec!["Feeds \u{25be}", "Read later (2)"]);
+    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Browse", "Saved \u{25be}"]);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Browse))));
+    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Browse", "Read later (2)"]);
+    // A source names itself, with its unread count and the way back to the directory.
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Feed(StreamId::new("feed/https://x.example/rss"))))));
+    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "https://x.example\u{2026} (4) \u{25be}", "Read later (2)"]);
 }
 
 #[test]
-fn picker_first_row_returns_to_the_default_view() {
+fn back_from_a_source_returns_to_its_directory() {
     let mut e = env();
     let mut rq = RenderQueue::new();
     let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Folder("X".into())))));
+    assert_eq!(e.context.inoink.tab, Tab::Browse);
     send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
     assert!(e.context.inoink.show_categories);
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::All))));
-    assert_eq!(e.context.inoink.collection, Collection::All);
-    assert_eq!(e.context.inoink.tab, Tab::Feeds);
-    assert!(!e.context.inoink.show_categories);
+    assert_eq!(e.context.inoink.directory, plato_core::view::inoink::state::Directory::Folders);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Feed(StreamId::new("feed/https://x.example/rss"))))));
+    assert_eq!(rows(&home), vec![4, 3, 2, 1], "a feed's list keeps the usual filters");
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert!(e.context.inoink.show_categories);
+    assert_eq!(e.context.inoink.directory, plato_core::view::inoink::state::Directory::Feeds);
 }
 
 fn menu_commands(home: &InoInkHome, e: &Env, id: u64) -> Vec<String> {

@@ -984,9 +984,7 @@ pub fn run() -> Result<(), Error> {
             },
             Event::OpenDetails(id) => {
                 view.children_mut().retain(|child| !child.is::<Menu>());
-                let html = context.inoink.store().and_then(|s| s.article_record(id).ok().flatten().map(|r| plato_core::view::inoink::details::details_html(s, id, &r)));
-                if let Some(html) = html {
-                    let r = Reader::from_html(context.fb.rect(), &html, None, &tx, &mut context);
+                if let Some(r) = Reader::from_details(context.fb.rect(), id, &tx, &mut context) {
                     let mut next_view = Box::new(r) as Box<dyn View>;
                     transfer_notifications(view.as_mut(), next_view.as_mut(), &mut rq, &mut context);
                     history.push(HistoryItem {
@@ -1158,6 +1156,37 @@ pub fn run() -> Result<(), Error> {
                     dithered: context.fb.dithered(),
                 });
                 view = next_view;
+            },
+            Event::OpenFeed(ref feed) if history.iter().any(|item| item.view.is::<InoInkHome>()) => {
+                // Unwind to the list in one step: each view left behind saves its place and
+                // releases its article, without drawing or sending anything.
+                let (quiet, _rx) = mpsc::channel();
+                let mut leaving = view;
+                let home = loop {
+                    if let Some(page) = leaving.downcast_mut::<PageView>() {
+                        page.cancel(&context);
+                    }
+                    leaving.handle_event(&Event::Back, &quiet, &mut VecDeque::new(), &mut RenderQueue::new(), &mut context);
+                    let item = history.pop().expect("a list in history");
+                    if item.view.is::<InoInkHome>() {
+                        break item;
+                    }
+                    leaving = item.view;
+                };
+                view = home.view;
+                if home.monochrome != context.fb.monochrome() {
+                    context.fb.set_monochrome(home.monochrome);
+                }
+                if home.dithered != context.fb.dithered() {
+                    context.fb.set_dithered(home.dithered);
+                }
+                if *view.rect() != context.fb.rect() {
+                    view.resize(context.fb.rect(), &tx, &mut rq, &mut context);
+                }
+                context.inoink.queue = None;
+                let open = Event::Select(EntryId::InoInk(plato_core::view::inoink::actions::InoInkEntry::OpenCategory(plato_core::inoink::model::Collection::Feed(feed.clone()))));
+                view.handle_event(&open, &tx, &mut bus, &mut rq, &mut context);
+                view.handle_event(&Event::Reseed, &tx, &mut bus, &mut rq, &mut context);
             },
             Event::Back if view.downcast_mut::<PageView>().is_some_and(|page| page.dismiss_qr(&mut rq)) => (),
             Event::Back => {

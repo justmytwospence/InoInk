@@ -1732,3 +1732,58 @@ fn export_writes_markdown_and_html_beside_the_data() {
     let html = std::fs::read_to_string(exports.join(&files[0])).unwrap();
     assert!(html.contains("<h2>Article 1</h2>") && html.contains("class=\"shaded\""));
 }
+
+// ---- Details -------------------------------------------------------------------------------
+
+/// Taps the left third of `reader` below its top strip (where a miss only pages back) until a
+/// feed is opened: where, and which.
+fn tap_for_feed(reader: &mut Reader, e: &mut Env) -> Option<(Point, Vec<StreamId>)> {
+    let area = *reader.rect();
+    for y in (area.min.y + area.height() as i32 / 8..area.max.y * 2 / 3).step_by(12) {
+        for x in (area.min.x..area.min.x + area.width() as i32 / 3).step_by(12) {
+            drive(reader, e, tap(x, y));
+            let opened: Vec<StreamId> = sent(e).into_iter().filter_map(|evt| if let Event::OpenFeed(f) = evt { Some(f) } else { None }).collect();
+            if !opened.is_empty() {
+                return Some((Point::new(x, y), opened));
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn details_source_opens_its_feed_only_from_details() {
+    let mut e = env_with(&[(1, "<p>Body</p>")]);
+    let rect = e.context.fb.rect();
+    let html = {
+        let store = e.context.inoink.store().unwrap();
+        let mut rec = store.article_record(ArticleId(1)).unwrap().unwrap();
+        rec.origin_title = "X & <Co>".into();
+        plato_core::view::inoink::details::details_html(store, ArticleId(1), &rec)
+    };
+    assert!(html.contains("<a href=\"inoink:source-feed\" style=\"text-decoration: underline\">X &amp; &lt;Co&gt;</a>"), "{html}");
+    assert!(!html.contains("x.example/rss"), "the stream never goes into the page");
+
+    let mut details = Reader::from_details(rect, ArticleId(1), &e.tx, &mut e.context).unwrap();
+    drive(&mut details, &mut e, Event::Update(plato_core::framebuffer::UpdateMode::Partial));
+    let (at, opened) = tap_for_feed(&mut details, &mut e).expect("the source link");
+    assert_eq!(opened, vec![StreamId::new("feed/https://x.example/rss")]);
+
+    // Any other page with the same link opens nothing.
+    let mut plain = Reader::from_html(rect, &html, None, &e.tx, &mut e.context);
+    drive(&mut plain, &mut e, Event::Update(plato_core::framebuffer::UpdateMode::Partial));
+    sent(&e);
+    drive(&mut plain, &mut e, tap(at.x, at.y));
+    assert!(!sent(&e).iter().any(|evt| matches!(evt, Event::OpenFeed(_))));
+}
+
+#[test]
+fn details_of_an_article_without_a_feed_has_no_link() {
+    let e = env_with(&[(1, "<p>Body</p>")]);
+    let store = e.context.inoink.store().unwrap();
+    let mut rec = store.article_record(ArticleId(1)).unwrap().unwrap();
+    rec.origin_stream = "user/-/label/Saved".into();
+    let html = plato_core::view::inoink::details::details_html(store, ArticleId(1), &rec);
+    assert!(!html.contains("inoink:source-feed"));
+    assert!(html.contains("<b>Source</b><br/>X</p>"));
+}

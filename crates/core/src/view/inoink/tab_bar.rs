@@ -1,4 +1,4 @@
-//! The two tabs under the top bar, one per Inoreader section; the active one names the current view.
+//! The tabs under the top bar (Newsfeed, Browse, Read later); the active one names the current view.
 
 use crate::color::{BLACK, SEPARATOR_NORMAL, WHITE};
 use crate::context::Context;
@@ -12,23 +12,25 @@ use crate::view::inoink::actions::InoInkEntry;
 use crate::view::inoink::state::Tab;
 use crate::view::{Bus, EntryId, Event, Hub, Id, RenderData, RenderQueue, View, ID_FEEDER};
 
-pub const TABS: [Tab; 2] = [Tab::Feeds, Tab::Saved];
+pub const TABS: [Tab; 3] = [Tab::Newsfeed, Tab::Browse, Tab::Saved];
+
+pub type TabLabels = [String; TABS.len()];
 
 pub struct TabBar {
     id: Id,
     rect: Rectangle,
     children: Vec<Box<dyn View>>,
     current: Tab,
-    labels: [String; 2],
+    labels: TabLabels,
 }
 
 impl TabBar {
-    pub fn new(rect: Rectangle, current: Tab, labels: [String; 2]) -> TabBar {
+    pub fn new(rect: Rectangle, current: Tab, labels: TabLabels) -> TabBar {
         TabBar { id: ID_FEEDER.next(), rect, children: Vec::new(), current, labels }
     }
 
     /// Redraws only when the selected tab or a label changed.
-    pub fn update(&mut self, current: Tab, labels: [String; 2], rq: &mut RenderQueue) {
+    pub fn update(&mut self, current: Tab, labels: TabLabels, rq: &mut RenderQueue) {
         if self.current != current || self.labels != labels {
             self.current = current;
             self.labels = labels;
@@ -36,7 +38,7 @@ impl TabBar {
         }
     }
 
-    pub fn labels(&self) -> &[String; 2] {
+    pub fn labels(&self) -> &TabLabels {
         &self.labels
     }
 

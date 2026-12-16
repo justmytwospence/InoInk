@@ -339,19 +339,23 @@ entry. Highlights and notes made on the Kobo live only in its database: export t
 
 ## Everyday use
 
-- Two tabs sit under the top bar, one per Inoreader section. **Newsfeed** shows unread articles
-  from everything you follow; **Read later** is your saved articles. The active tab names the view
-  you are in ("Finance (2) ▾", "Archive ▾"); tap it to open the list of views. From Newsfeed that is
-  the Newsfeed, your folders in Inoreader's order (with the unread count on the device) and your
-  monitoring feeds; from Read later it is Read later, the Archive (Inoreader's Archive, the saved
-  articles you finished and kept), Web pages (pages saved from outside your feeds), Annotations and
-  your tags. Tapping the other tab always opens on Newsfeed or Read later. The numbers are counts
+- Three tabs sit under the top bar. **Newsfeed** shows unread articles from everything you
+  follow. **Browse** lists where they come from: two chips at the bottom switch between your
+  **Folders** (in Inoreader's order, then your monitoring feeds) and every one of your **Feeds**
+  (A-Z, each listed once even when it is in several folders). The footer label sorts the list
+  (folders: Inoreader's order, name or most unread; feeds: name or most unread) and remembers a
+  choice for each; with Feeds showing, the search button narrows the list by name. Tap a folder
+  or feed to read it: the tab then names it ("Finance (2) ▾"), and tapping it or Back returns to
+  the same page of the directory. **Read later** is your saved articles; tap it again for Read
+  later, the Archive (Inoreader's Archive, the saved articles you finished and kept), Web pages
+  (pages saved from outside your feeds), Annotations and your tags. The numbers are unread counts
   on the device.
 - **Tap a headline to read it.** Each headline has a bookmark ribbon at the right of its title
   (an outline, filled once saved): **tap it to save for later** or remove the save. **Hold a
   headline for its menu**: Save for later (Restore to Read later in the Archive), Mark read, Archive (Remove from Archive in the Archive; it asks first, because Inoreader then forgets the reading progress), Mark read up to here, Mark read from
   here down (both include that headline and follow the list's order; not shown in Read later),
-  Details and Select.
+  Go to feed (its feed's list in Browse), Details and Select. In Details, the source is a link to
+  the same feed.
 - A bar along the left edge marks an unread headline this Kobo has not shown you before. It stays
   while you are in the list and is gone the next time you come back (after an article, waking, or
   switching lists). Seen is kept on the Kobo only; Inoreader and your other devices do not know
@@ -393,12 +397,13 @@ entry. Highlights and notes made on the Kobo live only in its database: export t
   remembers its own choice; defaults are unread only for the Newsfeed, everything for Read
   later, and everything with unread first for folders and feeds. Loading older articles from
   Inoreader at the end of a list only works with all articles, no grouping and newest first.
-  On the Newsfeed's list of folders the footer label sorts folders: Inoreader's order, name, or most unread.
+  In Browse the footer label sorts the folders or feeds instead.
 - The footer shows the page and how many there are ("2 / 7"; "+" when older articles can be
   loaded from Inoreader), and the page indicator sits just above it, under the headlines: one segment per page with the page shown
   dark (a short dark stretch on a line when there are too many pages for segments). Swipe or use the page
   paired arrows at the right of the footer to move between list pages. The bottom-left Back clears
-  an active search first, then returns a narrowed collection to its tab's list of views. At root
+  an active search first, then returns a folder or feed to Browse's directory and a saved list
+  to Read later's list of views. At root
   and in the view pickers its slot is blank; show, grouping or sort preferences alone do not make
   a parent. Inside a folder, **Feeds ▾** in the top bar opens a menu to switch between the
   folder and its feeds; the arrow at the top left also goes back to the list of views. An open menu

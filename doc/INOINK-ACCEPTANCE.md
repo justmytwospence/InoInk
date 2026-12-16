@@ -82,7 +82,7 @@ drive was not used.
 
 `scripts/build-inoink.sh --run-emulator --data target/inoink-fixtures` (Libra Colour geometry,
 1264x1680) replays a scripted tour and writes screenshots to `target/inoink-emulator-shots`:
-the Newsfeed with its end-of-list card; saving by tap; a headline's menu; the Newsfeed's folder list and a folder; Read later and its Sort menu (`05b-sort-menu`); an
+the Newsfeed with its end-of-list card; saving by tap; a headline's menu; Browse's folder list (`03-categories`), its feed list (`03b-feeds`) and a folder; Read later and its Sort menu (`05b-sort-menu`); an
 article with the bar, the next article's title and the page indicator; the Aa panel with its preset cards (`08-aa-panel`), the page reflowed to the dragged size while the finger is still down (`08b-aa-dragging`) and after release (`08c-aa-released`), the Bookish preset changed (`Bookish*`, Update and Save as new enabled, `08d-aa-preset-modified`) and the font picker with each family in its face (`08e-font-picker`); the next article (swipe up); its end-of-article popup (`09b-article-end`); a QR code; the light
 panel; the main menu; the Newsfeed after saving; a Hacker News link post as the article (`14-linked-article-tabs`) and its comments with thread lines (`15-linked-comments-tabs`). Screenshot `06-article` shows an Inoreader annotation
 underlined in paragraph 2 (placed by context, the sentence repeats in every paragraph) and a
@@ -254,10 +254,12 @@ that was merged.
 | Wi-Fi state inherited at launch, both on and off | NOT RUN |
 | Wi-Fi icon shows off, connecting and online; tapping it toggles Wi-Fi | NOT RUN |
 | Light panel: on/off, brightness and warmth steppers and sliders; the edge slide still works | NOT RUN |
-| Tabs (Newsfeed, Read later): the active tab names the view with its count; tapping it opens and closes its list; the other tab opens Newsfeed or Read later | NOT RUN |
+| Tabs (Newsfeed, Browse, Read later): each cell opens its tab; the active tab names the view with its count; Browse opens its directory and returns there from a folder or feed (same page); Read later opens and closes its list | NOT RUN |
 | Archive (Read later > Archive) lists the same articles as Saved > Archive on inoreader.com, with reading progress | NOT RUN |
 | Restore to Read later (menu, ribbon) moves an archived article back, progress kept; Remove from Archive asks first | NOT RUN |
-| Read later's list shows Read later, Archive, Web pages, Annotations and your tags; the Newsfeed's shows Newsfeed, folders and monitoring feeds | NOT RUN |
+| Read later's list shows Read later, Archive, Web pages, Annotations and your tags; Browse > Folders shows folders and monitoring feeds | NOT RUN |
+| Browse > Feeds lists every subscription once (a folderless one too) with its unread count, sorts A-Z or by most unread, and search narrows it by name; Back clears the search first | NOT RUN |
+| A folderless feed opens from Browse > Feeds, from a held headline's Go to feed, and from the source link in Details (from the list and from an open article); Back returns to the directory | NOT RUN |
 | Tap opens a headline; tapping the ribbon at the right saves or unsaves it; hold opens the menu; the outlined ribbon reads clearly without ghosting | PASS 2026-11-13 (Libra Colour 4.46.23852, 0.6.0-dev.4.36eee1d) |
 | End of unread list: "Mark N read" marks only what was seen and not saved, at once, with Undo | PASS 2026-11-13 (Libra Colour 4.46.23852, 0.6.0-dev.4.36eee1d) |
 | Mark-read button in the top bar asks, then marks the whole list read except saved articles; Undo restores | PASS 2026-11-13 (Libra Colour 4.46.23852, 0.6.0-dev.4.36eee1d) |

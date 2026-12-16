@@ -26,12 +26,21 @@ fn state_text(s: DownloadState) -> &'static str {
     }
 }
 
+/// The Details page's link to the article's feed.
+pub const FEED_LINK: &str = "inoink:source-feed";
+
 /// Details, summaries and annotations of one article as a standalone XHTML page.
 pub fn details_html(store: &Store, id: ArticleId, rec: &ArticleRecord) -> String {
     let mut h = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>Details</title></head><body>");
     h.push_str(&format!("<h1>{}</h1>", esc(&rec.title)));
     let row = |k: &str, v: &str| format!("<p><b>{}</b><br/>{}</p>", esc(k), esc(v));
-    h.push_str(&row("Source", &rec.origin_title));
+    if rec.feed_stream().is_some() {
+        // A fixed marker, not the stream: only the Details reader acts on it.
+        let name = if rec.origin_title.trim().is_empty() { "Go to feed" } else { rec.origin_title.as_str() };
+        h.push_str(&format!("<p><b>Source</b><br/><a href=\"{FEED_LINK}\" style=\"text-decoration: underline\">{}</a></p>", esc(name)));
+    } else {
+        h.push_str(&row("Source", &rec.origin_title));
+    }
     if !rec.author.is_empty() {
         h.push_str(&row("Author", &rec.author));
     }

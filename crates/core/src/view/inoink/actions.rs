@@ -4,7 +4,7 @@
 use crate::context::Context;
 use inoink::content::relocate;
 use inoink::model::*;
-use crate::view::inoink::state::{OpenMode, Tab, Undo};
+use crate::view::inoink::state::{Directory, OpenMode, Tab, Undo};
 use inoink::runtime::Command;
 use std::path::PathBuf;
 
@@ -64,6 +64,8 @@ pub enum InoInkEntry {
     ViewGroup(ArticleGroup),
     ViewSort(ArticleSort),
     CategorySort(CategorySort),
+    /// Browse lists folders or feeds.
+    Directory(Directory),
     SyncNow,
     Article(ArticleAction),
     UndoDone,

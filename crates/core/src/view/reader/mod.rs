@@ -127,6 +127,8 @@ pub struct Reader {
     /// Where text changes keep the reading position: the offset of the word that began the page
     /// when the changes started, and the page shown since (a page turn starts afresh).
     text_anchor: Option<(usize, usize)>,
+    /// A Details page: the feed its source link opens.
+    details_feed: Option<inoink::model::StreamId>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -871,6 +873,7 @@ impl Reader {
                 return_label: None,
                 live_text: None,
                 text_anchor: None,
+                details_feed: None,
             })
         })
     }
@@ -953,7 +956,20 @@ impl Reader {
             return_label: None,
             live_text: None,
             text_anchor: None,
+            details_feed: None,
         }
+    }
+
+    /// An article's Details page. Its source links to the article's feed.
+    pub fn from_details(rect: Rectangle, id: ArticleId, hub: &Hub, context: &mut Context) -> Option<Reader> {
+        let (html, feed) = {
+            let store = context.inoink.store()?;
+            let rec = store.article_record(id).ok().flatten()?;
+            (crate::view::inoink::details::details_html(store, id, &rec), rec.feed_stream())
+        };
+        let mut reader = Reader::from_html(rect, &html, None, hub, context);
+        reader.details_feed = feed;
+        Some(reader)
     }
 
     fn load_pixmap(&mut self, location: usize) {
@@ -4845,6 +4861,10 @@ impl View for Reader {
                                 _ => index = index.saturating_sub(1),
                             }
                             self.go_to_page(index, true, hub, rq, context);
+                        }
+                    } else if link.text == crate::view::inoink::details::FEED_LINK && self.details_feed.is_some() {
+                        if let Some(feed) = self.details_feed.clone() {
+                            hub.send(Event::OpenFeed(feed)).ok();
                         }
                     } else {
                         let mut doc = self.doc.lock().unwrap();

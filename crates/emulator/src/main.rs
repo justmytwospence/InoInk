@@ -444,14 +444,15 @@ fn main() -> Result<(), Error> {
                 },
                 Event::OpenDetails(id) => {
                     view.children_mut().retain(|child| !child.is::<Menu>());
-                    let html = context.inoink.store().and_then(|s| s.article_record(id).ok().flatten().map(|r| plato_core::view::inoink::details::details_html(s, id, &r)));
-                    if let Some(html) = html {
-                        let r = Reader::from_html(context.fb.rect(), &html, None, &tx, &mut context);
+                    if let Some(r) = Reader::from_details(context.fb.rect(), id, &tx, &mut context) {
                         let mut next_view = Box::new(r) as Box<dyn View>;
                         transfer_notifications(view.as_mut(), next_view.as_mut(), &mut rq, &mut context);
                         history.push(view as Box<dyn View>);
                         view = next_view;
                     }
+                },
+                Event::OpenFeed(ref feed) if history.iter().any(|v| v.is::<InoInkHome>()) => {
+                    view = open_feed(view, &mut history, feed, &tx, &mut bus, &mut rq, &mut context);
                 },
                 Event::OpenImage(ref path) => {
                     let inside = path.canonicalize().ok().zip(context.inoink.cache.root().canonicalize().ok()).is_some_and(|(p, root)| p.starts_with(root));
@@ -778,9 +779,35 @@ enum TourStep {
 
 /// A deterministic walk through the tabs, an article, the next article, the QR code, the light
 /// panel and the menu.
+/// Details' source link: unwinds to the list, each view left behind saving its place quietly,
+/// and opens the feed there.
+fn open_feed(view: Box<dyn View>, history: &mut Vec<Box<dyn View>>, feed: &plato_core::inoink::model::StreamId, tx: &mpsc::Sender<Event>, bus: &mut VecDeque<Event>, rq: &mut RenderQueue, context: &mut Context) -> Box<dyn View> {
+    let (quiet, _rx) = mpsc::channel();
+    let mut leaving = view;
+    let mut home = loop {
+        if let Some(page) = leaving.downcast_mut::<PageView>() {
+            page.cancel(context);
+        }
+        leaving.handle_event(&Event::Back, &quiet, &mut VecDeque::new(), &mut RenderQueue::new(), context);
+        let v = history.pop().expect("a list in history");
+        if v.is::<InoInkHome>() {
+            break v;
+        }
+        leaving = v;
+    };
+    if *home.rect() != context.fb.rect() {
+        home.resize(context.fb.rect(), tx, rq, context);
+    }
+    context.inoink.queue = None;
+    let open = Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(plato_core::inoink::model::Collection::Feed(feed.clone()))));
+    home.handle_event(&open, tx, bus, rq, context);
+    home.handle_event(&Event::Reseed, tx, bus, rq, context);
+    home
+}
+
 fn scripted_tour(rect: Rectangle) -> VecDeque<TourStep> {
     use plato_core::inoink::model::{ArticleId, Collection, ProgressFilter};
-    use plato_core::view::inoink::state::Tab;
+    use plato_core::view::inoink::state::{Directory, Tab};
     let w = rect.width() as i32;
     let dpi = CURRENT_DEVICE.dpi as f32 / 300.0;
     let bar = (121.0 * dpi) as i32;
@@ -798,9 +825,14 @@ fn scripted_tour(rect: Rectangle) -> VecDeque<TourStep> {
     t.push_back(TourStep::Wait(600));
     t.push_back(TourStep::Shot("02b-row-menu"));
     t.push_back(select(InoInkEntry::CancelSelection));
-    t.push_back(select(InoInkEntry::Tab(Tab::Feeds)));
+    t.push_back(select(InoInkEntry::Tab(Tab::Browse)));
+    t.push_back(select(InoInkEntry::Directory(Directory::Folders)));
     t.push_back(TourStep::Wait(800));
     t.push_back(TourStep::Shot("03-categories"));
+    t.push_back(select(InoInkEntry::Directory(Directory::Feeds)));
+    t.push_back(TourStep::Wait(800));
+    t.push_back(TourStep::Shot("03b-feeds"));
+    t.push_back(select(InoInkEntry::Directory(Directory::Folders)));
     t.push_back(select(InoInkEntry::OpenCategory(Collection::Folder("Reading".into()))));
     t.push_back(TourStep::Wait(800));
     t.push_back(TourStep::Shot("04-folder"));
@@ -917,7 +949,7 @@ fn scripted_tour(rect: Rectangle) -> VecDeque<TourStep> {
     t.push_back(TourStep::Shot("12-main-menu"));
     t.push_back(TourStep::Tap(w - bar / 2, bar / 2));
     t.push_back(TourStep::Wait(400));
-    t.push_back(select(InoInkEntry::Tab(Tab::Feeds)));
+    t.push_back(select(InoInkEntry::Tab(Tab::Newsfeed)));
     t.push_back(TourStep::Wait(800));
     t.push_back(TourStep::Shot("13-end-of-unread"));
     t.push_back(TourStep::Send(Event::OpenArticle(ArticleId(1005))));
@@ -1039,6 +1071,42 @@ mod tests {
             }
             geometry.set(((632, 840), (1264, 1680)));
         }
+    }
+
+    /// A context over a fresh data directory, with one article from `feed/a`.
+    fn test_context(name: &str) -> Context {
+        std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).unwrap();
+        let dir = std::env::temp_dir().join(format!("inoink-emulator-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = Settings::default();
+        settings.inoink.data_dir = dir;
+        let (tx, _rx) = mpsc::channel();
+        let mut inoink = InoInk::open(&settings.inoink, tx, false).unwrap();
+        let rec = plato_core::inoink::store::ArticleRecord { id: 1, title: "One".into(), origin_stream: "feed/a".into(), origin_title: "A".into(), raw_json: "{}".into(), ..Default::default() };
+        inoink.store_mut().unwrap().upsert_article(&rec, 0).unwrap();
+        Context::new(Box::new(Pixmap::new(600, 800, 3)), None, inoink, settings, Fonts::load().unwrap(),
+                     Box::new(FakeBattery::new()), Box::new(LightLevels::default()), Box::new(0u16))
+    }
+
+    #[test]
+    fn details_source_link_unwinds_to_the_feed() {
+        use plato_core::inoink::model::{ArticleId, Collection, StreamId};
+        let mut context = test_context("open-feed");
+        let (tx, _rx) = mpsc::channel();
+        let (mut bus, mut rq) = (VecDeque::new(), RenderQueue::new());
+        let home = InoInkHome::new(context.fb.rect(), &tx, &mut rq, &mut context);
+        let details = Reader::from_details(context.fb.rect(), ArticleId(1), &tx, &mut context).unwrap();
+        // Details over Details stands in for any reader left behind.
+        let details2 = Reader::from_details(context.fb.rect(), ArticleId(1), &tx, &mut context).unwrap();
+        let mut history: Vec<Box<dyn View>> = vec![Box::new(home), Box::new(details)];
+        context.inoink.queue = Some(plato_core::view::inoink::state::ReadingQueue { ids: vec![ArticleId(1)], read_later: false, label: "Newsfeed".into() });
+        let feed = StreamId::new("feed/a");
+        let view = open_feed(Box::new(details2), &mut history, &feed, &tx, &mut bus, &mut rq, &mut context);
+        assert!(view.is::<InoInkHome>());
+        assert!(history.is_empty());
+        assert_eq!(context.inoink.collection, Collection::Feed(feed));
+        assert!(!context.inoink.show_categories);
+        assert!(context.inoink.queue.is_none(), "the old reading queue is gone");
     }
 
     #[test]
