@@ -2007,6 +2007,89 @@ fn footer_has_separate_show_group_and_sort_menus() {
     assert!(locate_by_id(&home, ViewId::FilterMenu).is_some());
 }
 
+fn radios(entries: &[EntryKind]) -> Vec<(String, bool)> {
+    entries.iter().filter_map(|k| if let EntryKind::RadioButton(l, _, on) = k { Some((l.clone(), *on)) } else { None }).collect()
+}
+
+#[test]
+fn the_reader_menu_offers_rotation_high_up() {
+    use plato_core::view::menu::Menu;
+    use plato_core::view::menu_entry::MenuEntry;
+    let mut e = env();
+    let mut reader = open(&mut e, &[4, 3], false, 4);
+    let anchor = Rectangle::new(Point::new(1100, 0), Point::new(1264, 100));
+    drive(&mut reader, &mut e, Event::ToggleNear(ViewId::ArticleMenu, anchor));
+    let menu = locate_by_id(&reader, ViewId::ArticleMenu).map(|i| reader.children()[i].downcast_ref::<Menu>().unwrap()).expect("menu");
+    let kinds: Vec<&EntryKind> = menu.children().iter().filter_map(|c| c.downcast_ref::<MenuEntry>()).map(|m| m.kind()).collect();
+    let at = kinds.iter().position(|k| matches!(k, EntryKind::SubMenu(l, _) if l == "Rotation")).expect("Rotation");
+    assert_eq!(at, 2, "after Mark read and Tags");
+}
+
+#[test]
+fn rotation_menu_marks_the_fixed_orientation() {
+    use plato_core::device::{Orientation, CURRENT_DEVICE};
+    use plato_core::settings::RotationLock;
+    use plato_core::view::inoink::manage::rotation_menu;
+    let mut e = env();
+    let sub = |e: &Env, settings: bool| match rotation_menu(&e.context, settings) {
+        EntryKind::SubMenu(l, v) if l == "Rotation" => radios(&v),
+        other => panic!("{other:?}"),
+    };
+    let gyro = CURRENT_DEVICE.has_gyroscope();
+    e.context.settings.rotation_lock = Some(RotationLock::Landscape);
+    let r = sub(&e, false);
+    assert!(r.contains(&("Landscape".into(), true)) && r.contains(&("Portrait".into(), false)), "{r:?}");
+    assert!(!r.iter().any(|(l, _)| l == "Ignore"), "the reader offers no Ignore");
+    e.context.settings.rotation_lock = None;
+    let r = sub(&e, true);
+    if gyro {
+        assert!(r.contains(&("Auto".into(), true)) && r.iter().any(|(l, _)| l == "Ignore"));
+    } else {
+        // Without a gyroscope the orientation shown is the checked one.
+        let portrait = CURRENT_DEVICE.orientation(e.context.display.rotation) == Orientation::Portrait;
+        assert!(r.contains(&("Portrait".into(), portrait)) && r.contains(&("Landscape".into(), !portrait)), "{r:?}");
+    }
+    assert_eq!(settings_submenu(&e, "Rotation").len(), rotation_menu_len(&e));
+}
+
+fn rotation_menu_len(e: &Env) -> usize {
+    match plato_core::view::inoink::manage::rotation_menu(&e.context, true) {
+        EntryKind::SubMenu(_, v) => v.len(),
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_lock_turns_to_its_orientation_from_any_rotation() {
+    use plato_core::device::{Orientation, CURRENT_DEVICE};
+    use plato_core::settings::RotationLock;
+    use plato_core::view::inoink::manage::{locked_rotation, sensor_may_rotate};
+    for current in 0..4 {
+        for (lock, want) in [(RotationLock::Portrait, Orientation::Portrait), (RotationLock::Landscape, Orientation::Landscape)] {
+            let n = locked_rotation(current, Some(lock));
+            assert_eq!(CURRENT_DEVICE.orientation(n), want, "{current} {lock:?}");
+            if CURRENT_DEVICE.orientation(current) == want {
+                assert_eq!(n, current, "already there: unchanged");
+            }
+            assert_eq!(sensor_may_rotate(current, Some(lock)), CURRENT_DEVICE.orientation(current) == want);
+        }
+        assert_eq!(locked_rotation(current, None), current, "Auto leaves the display alone");
+        assert_eq!(locked_rotation(current, Some(RotationLock::Current)), current);
+        assert!(sensor_may_rotate(current, None));
+        assert!(!sensor_may_rotate(current, Some(RotationLock::Current)));
+    }
+}
+
+#[test]
+fn a_fixed_lock_round_trips_through_the_settings_file() {
+    use plato_core::settings::{RotationLock, Settings};
+    let mut s = Settings::default();
+    s.rotation_lock = Some(RotationLock::Landscape);
+    let text = toml::to_string(&s).unwrap();
+    let back: Settings = toml::from_str(&text).unwrap();
+    assert_eq!(back.rotation_lock, Some(RotationLock::Landscape));
+}
+
 fn settings_submenu(e: &Env, name: &str) -> Vec<EntryKind> {
     let settings = plato_core::view::inoink::manage::main_menu_entries(&e.context)
         .into_iter()

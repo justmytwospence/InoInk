@@ -1073,7 +1073,7 @@ fn held_links_and_web_more_queue_their_own_urls_offline() {
                 hold_external_link(&mut r, &mut e);
                 r
             };
-            choose_link_action(&mut reader, &mut e, index - usize::from(web), 6 - usize::from(web));
+            choose_link_action(&mut reader, &mut e, index - usize::from(web), 6);
             let ops = e.context.inoink.store().unwrap().org_ops().unwrap();
             assert_eq!(ops.len(), 1, "{ops:?}");
             assert_eq!(ops[0].kind, kind);

@@ -35,6 +35,10 @@ impl MenuEntry {
         }
     }
 
+    pub fn kind(&self) -> &EntryKind {
+        &self.kind
+    }
+
     pub fn update(&mut self, value: bool, rq: &mut RenderQueue) {
         if let Some(v) = self.kind.get() {
             if v != value {

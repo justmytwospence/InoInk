@@ -32,6 +32,7 @@ use plato_core::lightsensor::{LightSensor, KoboLightSensor};
 use plato_core::battery::{Battery, KoboBattery};
 use plato_core::geom::{Rectangle, DiagDir, Region};
 use plato_core::view::inoink::home::InoInkHome;
+use plato_core::view::inoink::manage;
 use plato_core::view::inoink::actions::{open_article, open_document, OpenResult};
 use plato_core::view::inoink::image_view::ImageView;
 use plato_core::view::inoink::state::InoInk;
@@ -40,7 +41,7 @@ use plato_core::view::reader::Reader;
 use plato_core::view::dialog::Dialog;
 use plato_core::view::intermission::Intermission;
 use plato_core::view::notification::show_notification;
-use plato_core::device::{CURRENT_DEVICE, Orientation, FrontlightKind};
+use plato_core::device::{CURRENT_DEVICE, FrontlightKind};
 use plato_core::startup_check;
 use plato_core::font::Fonts;
 use plato_core::rtc::Rtc;
@@ -343,6 +344,15 @@ pub fn run() -> Result<(), Error> {
 
     let (tx, rx) = mpsc::channel();
     let mut context = build_context(fb, &tx, started).context("can't build context")?;
+
+    // A fixed orientation chosen earlier applies before the first screen and touch.
+    let locked = manage::locked_rotation(context.display.rotation, context.settings.rotation_lock);
+    if locked != context.display.rotation {
+        if let Ok(dims) = context.fb.set_rotation(locked) {
+            context.display.rotation = locked;
+            context.display.dims = dims;
+        }
+    }
 
     context.plugged = context.battery.status().is_ok_and(|v| v[0].is_wired());
 
@@ -665,13 +675,8 @@ pub fn run() -> Result<(), Error> {
                             println!("Gyro rotation: {}", n);
                         }
 
-                        if let Some(rotation_lock) = context.settings.rotation_lock {
-                            let orientation = CURRENT_DEVICE.orientation(n);
-                            if rotation_lock == RotationLock::Current ||
-                               (rotation_lock == RotationLock::Portrait && orientation == Orientation::Landscape) ||
-                               (rotation_lock == RotationLock::Landscape && orientation == Orientation::Portrait) {
-                                continue;
-                            }
+                        if !manage::sensor_may_rotate(n, context.settings.rotation_lock) {
+                            continue;
                         }
 
                         tx.send(Event::Select(EntryId::Rotate(n))).ok();
@@ -1197,13 +1202,18 @@ pub fn run() -> Result<(), Error> {
                     if item.dithered != context.fb.dithered() {
                         context.fb.set_dithered(item.dithered);
                     }
-                    if CURRENT_DEVICE.orientation(item.rotation) != CURRENT_DEVICE.orientation(context.display.rotation) {
+                    // A fixed orientation stays; otherwise the view comes back as it was.
+                    let fixed = matches!(context.settings.rotation_lock, Some(RotationLock::Portrait | RotationLock::Landscape));
+                    if !fixed && CURRENT_DEVICE.orientation(item.rotation) != CURRENT_DEVICE.orientation(context.display.rotation) {
                         wait_for_all(&mut updating, &mut context);
                         if let Ok(dims) = context.fb.set_rotation(item.rotation) {
                             raw_sender.send(display_rotate_event(item.rotation)).ok();
                             context.display.rotation = item.rotation;
                             context.display.dims = dims;
                         }
+                    }
+                    if *view.rect() != context.fb.rect() {
+                        view.resize(context.fb.rect(), &tx, &mut rq, &mut context);
                     }
                     view.handle_event(&Event::Reseed, &tx, &mut bus, &mut rq, &mut context);
                 } else if !view.is::<InoInkHome>() {
@@ -1280,8 +1290,32 @@ pub fn run() -> Result<(), Error> {
                 }
             },
             Event::Select(EntryId::SetRotationLock(rotation_lock)) => {
-                context.settings.rotation_lock = rotation_lock;
-
+                // A fixed orientation turns the screen now; it is kept only if that worked.
+                let n = manage::locked_rotation(context.display.rotation, rotation_lock);
+                if n == context.display.rotation {
+                    context.settings.rotation_lock = rotation_lock;
+                } else if !view.might_rotate() {
+                    show_notification(view.as_mut(), "Could not rotate screen".to_string(), &tx, &mut rq, &mut context);
+                } else {
+                    wait_for_all(&mut updating, &mut context);
+                    match context.fb.set_rotation(n) {
+                        Ok(dims) => {
+                            raw_sender.send(display_rotate_event(n)).ok();
+                            context.display.rotation = n;
+                            context.settings.rotation_lock = rotation_lock;
+                            if context.display.dims != dims {
+                                context.display.dims = dims;
+                                view.resize(Rectangle::from(dims), &tx, &mut rq, &mut context);
+                            } else {
+                                rq.add(RenderData::new(view.id(), context.fb.rect(), UpdateMode::Full));
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("Can't rotate: {:#}.", e);
+                            show_notification(view.as_mut(), "Could not rotate screen".to_string(), &tx, &mut rq, &mut context);
+                        },
+                    }
+                }
             },
             Event::Select(EntryId::SetButtonScheme(button_scheme)) => {
                 context.settings.button_scheme = button_scheme;

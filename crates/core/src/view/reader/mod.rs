@@ -3509,6 +3509,10 @@ impl Reader {
             EntryKind::Command("Load original page".to_string(), act(ArticleAction::LoadOriginal)),
         ];
         let mut entries = entries;
+        if self.might_rotate() {
+            // After Tags: high in the menu, never behind More.
+            entries.insert(2, crate::view::inoink::manage::rotation_menu(context, false));
+        }
         if self.has_contents() {
             // Before Details: the article's headings.
             let at = entries.len() - 2;
@@ -3833,7 +3837,11 @@ impl Reader {
             self.children.remove(index);
             return;
         }
-        let entries = crate::view::inoink::actions::link_menu_entries(&url, offer_open);
+        let mut entries = crate::view::inoink::actions::link_menu_entries(&url, offer_open);
+        // The loaded page's own menu (not a held link's) also turns the screen.
+        if !offer_open && self.web.is_some() && self.might_rotate() {
+            entries.push(crate::view::inoink::manage::rotation_menu(context, false));
+        }
         let menu = Menu::new(rect, ViewId::LinkMenu, MenuKind::Contextual, entries, context);
         rq.add(RenderData::new(menu.id(), *menu.rect(), UpdateMode::Gui));
         self.children.push(Box::new(menu) as Box<dyn View>);

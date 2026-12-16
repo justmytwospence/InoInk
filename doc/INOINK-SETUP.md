@@ -493,7 +493,8 @@ entry. Highlights and notes made on the Kobo live only in its database: export t
   quits. A grey "Image unavailable - retry" line is a retryable placeholder.
 - Short messages appear one at a time, centred just below the top bar; a new one replaces the one showing. After **Archive** or a bulk change, the list updates without a message. **Main menu > Undo last change** restores the latest such change until it is replaced by another Archive or bulk change. There is no countdown; Undo is available for the current app session.
 - Main menu: Follow a feed, Settings (where the previous and next titles show, the
-  [sleep screen](#sleep-screen), sync without Wi-Fi, offline storage, how long to keep unread articles, page-turn buttons, rotation, invert colors,
+  [sleep screen](#sleep-screen), automatic sync Wi-Fi, offline storage, how long to keep unread articles, page-turn buttons, rotation (also in an article's More menu; Portrait or Landscape stays
+  until Auto), invert colors,
   Inoreader API budget), Manage (rename or move feeds between folders, unfollow, rename or delete folders, keep a
   folder offline, monitoring searches), Status (sync, changes waiting, Inoreader's daily limits,
   Karakeep) and About.

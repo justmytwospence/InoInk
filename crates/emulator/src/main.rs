@@ -19,6 +19,7 @@ use plato_core::document::sys_info_as_html;
 use plato_core::view::{View, Event, ViewId, EntryId, AppCmd, EntryKind, SliderId};
 use plato_core::view::{process_render_queue, wait_for_all, handle_event, RenderQueue, RenderData};
 use plato_core::view::inoink::home::InoInkHome;
+use plato_core::view::inoink::manage;
 use plato_core::view::inoink::actions::{open_article, open_document, InoInkEntry, OpenResult};
 use plato_core::view::inoink::image_view::ImageView;
 use plato_core::view::inoink::state::InoInk;
@@ -181,6 +182,8 @@ fn main() -> Result<(), Error> {
     let fb = FBCanvas::new(canvas, width, height, opts.scale, Rc::clone(&geometry));
     let (tx, rx) = mpsc::channel();
     let mut context = build_context(Box::new(fb), &opts, &tx)?;
+    // A fixed orientation chosen earlier applies before the first screen.
+    rotate_to(manage::locked_rotation(context.display.rotation, context.settings.rotation_lock), &mut context);
     // Live mode uses the computer's own network, which is up from the start.
     context.online = opts.online;
     context.settings.wifi = opts.online || context.settings.wifi;
@@ -556,14 +559,7 @@ fn main() -> Result<(), Error> {
                     }
                     if let Some(v) = history.pop() {
                         view = v;
-                        if view.is::<InoInkHome>() {
-                            if context.display.rotation % 2 != 1 {
-                                if let Ok(dims) = context.fb.set_rotation(DEFAULT_ROTATION) {
-                                    context.display.rotation = DEFAULT_ROTATION;
-                                    context.display.dims = dims;
-                                }
-                            }
-                        }
+                        restore_view(view.as_mut(), &tx, &mut rq, &mut context);
                         view.handle_event(&Event::Reseed, &tx, &mut bus, &mut rq, &mut context);
                     }
                 },
@@ -642,6 +638,12 @@ fn main() -> Result<(), Error> {
                         }
                     }
                 },
+                Event::Select(EntryId::SetRotationLock(lock)) => {
+                    wait_for_all(&mut updating, &mut context);
+                    if !set_rotation_lock(lock, view.as_mut(), &tx, &mut rq, &mut context) {
+                        show_notification(view.as_mut(), "Could not rotate screen".to_string(), &tx, &mut rq, &mut context);
+                    }
+                },
                 Event::Select(EntryId::SetButtonScheme(button_scheme)) => {
                     context.settings.button_scheme = button_scheme;
                 },
@@ -695,7 +697,10 @@ fn main() -> Result<(), Error> {
                     }
                 },
                 Event::Device(DeviceEvent::RotateScreen(n)) => {
-                    tx.send(Event::Select(EntryId::Rotate(n))).ok();
+                    // The keys stand in for the gyroscope: a fixed orientation filters them.
+                    if manage::sensor_may_rotate(n, context.settings.rotation_lock) {
+                        tx.send(Event::Select(EntryId::Rotate(n))).ok();
+                    }
                 },
                 Event::Select(EntryId::Quit) => {
                     break 'outer;
@@ -779,6 +784,48 @@ enum TourStep {
 
 /// A deterministic walk through the tabs, an article, the next article, the QR code, the light
 /// panel and the menu.
+/// Turns the framebuffer to `n`. False when it could not.
+fn rotate_to(n: i8, context: &mut Context) -> bool {
+    if n == context.display.rotation {
+        return true;
+    }
+    match context.fb.set_rotation(n) {
+        Ok(dims) => {
+            context.display.rotation = n;
+            context.display.dims = dims;
+            true
+        },
+        Err(_) => false,
+    }
+}
+
+/// Reader > Rotation and Settings > Rotation: a fixed orientation turns the screen now and is
+/// kept only if that worked. False when it could not.
+fn set_rotation_lock(lock: Option<plato_core::settings::RotationLock>, view: &mut dyn View, tx: &mpsc::Sender<Event>, rq: &mut RenderQueue, context: &mut Context) -> bool {
+    let n = manage::locked_rotation(context.display.rotation, lock);
+    if n != context.display.rotation && (!view.might_rotate() || !rotate_to(n, context)) {
+        return false;
+    }
+    context.settings.rotation_lock = lock;
+    if *view.rect() != context.fb.rect() {
+        view.resize(context.fb.rect(), tx, rq, context);
+    }
+    true
+}
+
+/// A view shown again after Back: the list returns upright unless an orientation is fixed,
+/// and a view laid out for another size is laid out again.
+fn restore_view(view: &mut dyn View, tx: &mpsc::Sender<Event>, rq: &mut RenderQueue, context: &mut Context) {
+    use plato_core::settings::RotationLock;
+    let fixed = matches!(context.settings.rotation_lock, Some(RotationLock::Portrait | RotationLock::Landscape));
+    if view.is::<InoInkHome>() && !fixed && context.display.rotation % 2 != 1 {
+        rotate_to(DEFAULT_ROTATION, context);
+    }
+    if *view.rect() != context.fb.rect() {
+        view.resize(context.fb.rect(), tx, rq, context);
+    }
+}
+
 /// Details' source link: unwinds to the list, each view left behind saving its place quietly,
 /// and opens the feed there.
 fn open_feed(view: Box<dyn View>, history: &mut Vec<Box<dyn View>>, feed: &plato_core::inoink::model::StreamId, tx: &mpsc::Sender<Event>, bus: &mut VecDeque<Event>, rq: &mut RenderQueue, context: &mut Context) -> Box<dyn View> {
@@ -1107,6 +1154,31 @@ mod tests {
         assert_eq!(context.inoink.collection, Collection::Feed(feed));
         assert!(!context.inoink.show_categories);
         assert!(context.inoink.queue.is_none(), "the old reading queue is gone");
+    }
+
+    #[test]
+    fn a_fixed_orientation_is_kept_only_when_the_screen_turns() {
+        use plato_core::device::Orientation;
+        use plato_core::settings::RotationLock;
+        let mut context = test_context("lock");
+        let (tx, _rx) = mpsc::channel();
+        let mut rq = RenderQueue::new();
+        let mut home = InoInkHome::new(context.fb.rect(), &tx, &mut rq, &mut context);
+        let (same, other) = match CURRENT_DEVICE.orientation(context.display.rotation) {
+            Orientation::Portrait => (RotationLock::Portrait, RotationLock::Landscape),
+            Orientation::Landscape => (RotationLock::Landscape, RotationLock::Portrait),
+        };
+        // The test framebuffer cannot turn: the other orientation is refused and not kept.
+        assert!(!set_rotation_lock(Some(other), &mut home, &tx, &mut rq, &mut context));
+        assert_eq!(context.settings.rotation_lock, None);
+        assert!(set_rotation_lock(Some(same), &mut home, &tx, &mut rq, &mut context));
+        assert_eq!(context.settings.rotation_lock, Some(same));
+        // Back to a list laid out for another size: laid out again, the rotation untouched.
+        let rotation = context.display.rotation;
+        let mut small = InoInkHome::new(rect![0, 0, 300, 400], &tx, &mut rq, &mut context);
+        restore_view(&mut small, &tx, &mut rq, &mut context);
+        assert_eq!(*small.rect(), context.fb.rect());
+        assert_eq!(context.display.rotation, rotation);
     }
 
     #[test]

@@ -246,7 +246,8 @@ More detail, including security notes and everyday use: [doc/INOINK-SETUP.md](do
   and turns while a sync runs. the main menu shows when the last sync was ("Synced 5 min ago"), and Settings > Inoreader
   API budget today's requests.
 - **Article:** tap the middle of the page to show the action bars (Aa, Star, Archive, More above; Back at the bottom left).
-  Tap the left or right third to turn pages. More: Mark read, Tags, Send to
+  Tap the left or right third to turn pages. More: Mark read, Tags, Rotation (Portrait or
+  Landscape stays until you choose Auto, across articles and restarts), Send to
   Karakeep, Show QR code, Export highlights, Contents (articles with headings), Details, Load original page (the article
   switches to it when it arrives). Tap an image to enlarge it. After a jump, Return in the top margin goes back; hold it to stay.
 - **Light:** the bulb icon opens a panel for brightness and warmth; sliding along the left edge

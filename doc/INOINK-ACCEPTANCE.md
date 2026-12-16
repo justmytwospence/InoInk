@@ -217,6 +217,7 @@ that was merged.
 | Image viewer: pinch and spread zoom, Zoom out / Fit / Zoom in, drag to pan, double-tap fit and 2x; reopening the image keeps its zoom | NOT RUN |
 | Frontlight and warmth | NOT RUN |
 | Rotation (portrait and landscape) | NOT RUN |
+| Reader More > Rotation: Landscape turns the screen at once; Back keeps the list in landscape; a restart opens in landscape; Auto gives the gyroscope back | NOT RUN |
 | Ten suspend/wake cycles; no sync starts while suspended | NOT RUN |
 | USB share and unshare; the database opens afterwards | NOT RUN |
 | Read downloaded articles and images with Wi-Fi off | NOT RUN |
