@@ -8,7 +8,8 @@ use crate::framebuffer::Framebuffer;
 use crate::settings::{IntermKind, SleepScreen, LOGO_SPECIAL_PATH, COVER_SPECIAL_PATH};
 use crate::color::{TEXT_NORMAL, TEXT_INVERTED_HARD};
 use crate::context::Context;
-use super::inoink::sleep::{self, Picture, SleepStatus};
+use super::inoink::sleep::{self, ArticleCover, Picture, SleepStatus};
+use super::reader::Reader;
 
 pub struct Intermission {
     id: Id,
@@ -26,6 +27,8 @@ pub enum Message {
     Card(String, Box<SleepStatus>),
     /// The screen left as it was, with an optional picture and a small label over it.
     Page(Option<Box<Picture>>),
+    /// The open article's magazine cover.
+    Article(Box<ArticleCover>),
 }
 
 impl Intermission {
@@ -33,6 +36,27 @@ impl Intermission {
     /// Sleep screen; sharing, and the Plato choice, use Plato's `intermissions`.
     pub fn new(rect: Rectangle, kind: IntermKind, context: &mut Context) -> Intermission {
         let choice = context.settings.inoink.sleep_screen;
+        Self::with_screen(rect, kind, choice, context)
+    }
+
+    /// The screen for `kind` over `view`: sleeping in an article follows Settings > Article sleep
+    /// screen when one is chosen; everything else is [`Intermission::new`].
+    pub fn for_view(rect: Rectangle, kind: IntermKind, view: &dyn View, context: &mut Context) -> Intermission {
+        let choice = context.settings.inoink.article_sleep_screen;
+        let article = view.downcast_ref::<Reader>().and_then(|r| r.sleep_article()).map(|(id, p, s)| (id, p, s.to_vec()));
+        match (kind, choice, article) {
+            (IntermKind::Suspend, Some(SleepScreen::Magazine), Some((id, progress, sources))) => {
+                match sleep::gather_article(context, &rect, id, progress, &sources) {
+                    Some(cover) => Intermission { id: ID_FEEDER.next(), rect, children: Vec::new(), message: Message::Article(Box::new(cover)), halt: false },
+                    None => Self::new(rect, kind, context),
+                }
+            },
+            (IntermKind::Suspend, Some(choice), Some(_)) => Self::with_screen(rect, kind, choice, context),
+            _ => Self::new(rect, kind, context),
+        }
+    }
+
+    fn with_screen(rect: Rectangle, kind: IntermKind, choice: SleepScreen, context: &mut Context) -> Intermission {
         let message = match (kind, choice) {
             (IntermKind::Share, _) | (_, SleepScreen::Plato) => {
                 let path = &context.settings.intermissions[kind];
@@ -44,7 +68,8 @@ impl Intermission {
                 }
             },
             // A page left on screen for days says nothing: powering off always shows the card.
-            (IntermKind::PowerOff, _) | (IntermKind::Suspend, SleepScreen::StatusCard) => {
+            // Magazine needs an article: elsewhere it is the status card.
+            (IntermKind::PowerOff, _) | (IntermKind::Suspend, SleepScreen::StatusCard | SleepScreen::Magazine) => {
                 Message::Card(kind.text().to_string(), Box::new(SleepStatus::gather(context)))
             },
             (IntermKind::Suspend, SleepScreen::CurrentPage) => Message::Page(None),
@@ -82,6 +107,10 @@ impl View for Intermission {
         match self.message {
             Message::Card(ref title, ref status) => {
                 sleep::render_card(fb, fonts, &self.rect, title, status, self.halt);
+                return;
+            },
+            Message::Article(ref cover) => {
+                sleep::render_article_cover(fb, fonts, &self.rect, cover);
                 return;
             },
             Message::Page(ref picture) => {
@@ -166,7 +195,7 @@ impl View for Intermission {
                     }
                 }
             },
-            Message::Card(..) | Message::Page(..) => (),
+            Message::Card(..) | Message::Page(..) | Message::Article(..) => (),
         }
     }
 

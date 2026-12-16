@@ -98,7 +98,9 @@ public API and does not try to match the Inoreader website feature for feature; 
 - Sleep screens, after [Kobalt](https://kobalt.nicoverbruggen.be)'s: a status card with your
   unread and Read later counts, when InoInk last synced and the battery (the default); the
   page you were on, left as it was with a small Sleeping label; that page with a picture of
-  yours over it; or the classic logo. Powering off shows the card in white on black.
+  yours over it; or the classic logo. Powering off shows the card in white on black. With an
+  article open, it can show a magazine cover instead (Settings > Article sleep screen):
+  the publication, the headline, the article's own first photo and how far you have read.
 - Tags, feed and folder management, and monitoring searches, as far as the
   public API allows.
 
@@ -268,7 +270,9 @@ More detail, including security notes and everyday use: [doc/INOINK-SETUP.md](do
   on the Kobo drive: one is picked at random each time, scaled to fit the screen, and
   transparent parts let the page show through (until there is a PNG there, the page shows on its
   own). The screen is drawn from what is already on the Kobo: going to sleep never waits for the
-  network. See [doc/INOINK-SETUP.md](doc/INOINK-SETUP.md#sleep-screen).
+  network. Settings > Article sleep screen chooses separately for when an article is open:
+  Same as general (the default), Magazine cover, or any of the above. See
+  [doc/INOINK-SETUP.md](doc/INOINK-SETUP.md#sleep-screen).
 - **Quitting:** returns to the Kobo interface in a few seconds. On MediaTek models (Libra Colour, Clara Colour, Clara BW, Elipsa 2E) with
   the Kobo's Bluetooth on, quitting restarts the Kobo instead (about half a minute), because restarting only the Kobo interface can then
   crash it. See [doc/INOINK-SETUP.md](doc/INOINK-SETUP.md#quitting).

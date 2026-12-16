@@ -93,6 +93,8 @@ pub enum InoInkEntry {
     OpenDetails(ArticleId),
     SetQueueTitles(crate::settings::QueueTitles),
     SetSleepScreen(crate::settings::SleepScreen),
+    /// What the screen shows when the Kobo sleeps over an article; `None`: the same as always.
+    SetArticleSleepScreen(Option<crate::settings::SleepScreen>),
     /// Whether a sync waits for the Wi-Fi or turns it on.
     SetWifiPolicy(inoink::runtime::WifiPolicy),
     /// A feed's choice of loading the original page's text for its articles.

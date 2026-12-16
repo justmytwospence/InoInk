@@ -157,6 +157,7 @@ fn settings_entries(context: &Context) -> Vec<EntryKind> {
         ),
     ];
     entries.push(EntryKind::SubMenu("Sleep screen".into(), sleep_screen_entries(context)));
+    entries.push(EntryKind::SubMenu("Article sleep screen".into(), article_sleep_screen_entries(context)));
     entries.push(EntryKind::SubMenu("Automatic sync Wi-Fi".into(), wifi_policy_entries(context)));
     entries.push(EntryKind::SubMenu(
         "Offline storage".into(),
@@ -240,16 +241,32 @@ pub fn sensor_may_rotate(n: i8, lock: Option<RotationLock>) -> bool {
 
 pub fn sleep_screen_entries(context: &Context) -> Vec<EntryKind> {
     let current = context.settings.inoink.sleep_screen;
-    let mut entries: Vec<EntryKind> = SleepScreen::ALL
+    let mut entries: Vec<EntryKind> = SleepScreen::GENERAL
         .iter()
         .map(|&s| EntryKind::RadioButton(s.label().to_string(), EntryId::InoInk(InoInkEntry::SetSleepScreen(s)), s == current))
         .collect();
+    push_picture_hint(context, &mut entries);
+    entries
+}
+
+/// Settings > Article sleep screen: the same as always (the default), the magazine cover, or
+/// any of the general choices, for when the Kobo sleeps with an article open.
+pub fn article_sleep_screen_entries(context: &Context) -> Vec<EntryKind> {
+    let current = context.settings.inoink.article_sleep_screen;
+    let radio = |label: &str, s: Option<SleepScreen>| EntryKind::RadioButton(label.to_string(), EntryId::InoInk(InoInkEntry::SetArticleSleepScreen(s)), s == current);
+    let mut entries = vec![radio("Same as general", None), radio(SleepScreen::Magazine.label(), Some(SleepScreen::Magazine))];
+    entries.extend(SleepScreen::GENERAL.iter().map(|&s| radio(s.label(), Some(s))));
+    push_picture_hint(context, &mut entries);
+    entries
+}
+
+/// Where the pictures go, while the folder is empty.
+fn push_picture_hint(context: &Context, entries: &mut Vec<EntryKind>) {
     let dir = crate::view::inoink::sleep::screensaver_dir(&context.inoink.data_dir);
     if crate::view::inoink::sleep::pictures(&dir).is_empty() {
         entries.push(EntryKind::Separator);
         entries.push(EntryKind::Message("For a picture, put PNG files in .adds/inoink/screensaver".into(), None));
     }
-    entries
 }
 
 /// What a sync does while the Wi-Fi is off.
@@ -416,6 +433,11 @@ pub fn apply(context: &mut Context, entry: &InoInkEntry, prompt_text: Option<&st
         InoInkEntry::SetSleepScreen(s) => {
             context.settings.inoink.sleep_screen = *s;
             context.inoink.settings.sleep_screen = *s;
+            Ok(None)
+        }
+        InoInkEntry::SetArticleSleepScreen(s) => {
+            context.settings.inoink.article_sleep_screen = *s;
+            context.inoink.settings.article_sleep_screen = *s;
             Ok(None)
         }
         InoInkEntry::SetWifiPolicy(p) => {
