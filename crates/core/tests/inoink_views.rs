@@ -1524,7 +1524,7 @@ fn the_last_article_has_no_next_button() {
     assert!(end_popup(&reader).continue_rect().is_none());
 }
 
-/// The radio buttons of Main menu > Settings > Sync without Wi-Fi: (label, selected).
+/// The radio buttons of Main menu > Settings > Automatic sync Wi-Fi: (label, selected).
 fn wifi_policy_radios(e: &Env) -> Vec<(String, bool)> {
     let menu = plato_core::view::inoink::manage::main_menu_entries(&e.context);
     let settings = menu.into_iter().find_map(|k| match k {
@@ -1532,9 +1532,9 @@ fn wifi_policy_radios(e: &Env) -> Vec<(String, bool)> {
         _ => None,
     }).expect("Settings");
     let wifi = settings.into_iter().find_map(|k| match k {
-        EntryKind::SubMenu(l, v) if l == "Sync without Wi-Fi" => Some(v),
+        EntryKind::SubMenu(l, v) if l == "Automatic sync Wi-Fi" => Some(v),
         _ => None,
-    }).expect("Sync without Wi-Fi");
+    }).expect("Automatic sync Wi-Fi");
     wifi.into_iter().filter_map(|k| match k {
         EntryKind::RadioButton(l, _, on) => Some((l, on)),
         _ => None,

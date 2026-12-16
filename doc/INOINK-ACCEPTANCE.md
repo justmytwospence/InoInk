@@ -321,7 +321,8 @@ that was merged.
 | Browser installer, Chrome on macOS: the page shows the model, firmware, installed version and NickelMenu; Install writes `.adds/inoink/INSTALL.TGZ`, `INSTALL.SUM`, `current/inoink.sh` and `.adds/nm/inoink`; after ejecting, InoInk starts from NickelMenu and `inoink.log` says "installed release"; no `FSCK0000.000` or `.crswap` files appear after the Kobo's disk check | NOT RUN |
 | Browser installer update over an installed release keeps data and sign-in, and the previous release stays for rollback | NOT RUN |
 | Browser installer removal: keep data, reset settings and delete everything each leave the Kobo as described, and the NickelMenu entry goes | NOT RUN |
-| Wait for Wi-Fi (default), Wi-Fi off: no sync and no Wi-Fi at launch or wake; the status says Offline; tapping sync says "Turn on Wi-Fi to sync"; turning the Wi-Fi on syncs once (and sends changes made offline) | NOT RUN |
+| Wait for Wi-Fi (default), Wi-Fi off: no sync and no Wi-Fi at launch or wake; the status says Offline; turning the Wi-Fi on syncs once (and sends changes made offline) | NOT RUN |
+| Wait for Wi-Fi, Wi-Fi off: tapping sync turns the Wi-Fi on (icon connecting, then online), syncs and turns it off again; with no reachable network it goes off after about a minute; Wi-Fi the user turned on stays on | NOT RUN |
 | Turn on Wi-Fi to sync, Wi-Fi off: launch, wake and a tap on sync turn the Wi-Fi on (icon connecting, then online; status "Turning on Wi-Fi"), sync, and turn it off again; `inoink.log` shows `wifi: on for a sync` / `wifi: off after the sync` | NOT RUN |
 | Turn on Wi-Fi to sync, Wi-Fi switched on with the icon (or on at launch): it stays on after syncs and comes back after a wake | NOT RUN |
 | Turn on Wi-Fi to sync: a change made offline turns the Wi-Fi on at most every 15 minutes; tapping the icon off while it connects leaves it off | NOT RUN |

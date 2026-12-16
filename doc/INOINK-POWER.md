@@ -79,13 +79,14 @@ progress every hour. See [INOINK-SYNC.md](INOINK-SYNC.md#quota-and-scheduling).
 
 ### The setting
 
-Main menu > Settings > Sync without Wi-Fi:
+Tapping sync with the Wi-Fi off always turns it on, syncs and turns it off again (the status
+line says "Turning on Wi-Fi" meanwhile). Main menu > Settings > Automatic sync Wi-Fi decides what
+the syncs that come due on their own do:
 
 - **Wait for Wi-Fi** (default). A sync that comes due while the Wi-Fi is off waits. Nothing is
   sent, no request fails, and the waiting sync runs as one pass once the Wi-Fi has an address.
-  Tapping sync with the Wi-Fi off says "Turn on Wi-Fi to sync" and syncs once it connects.
 - **Turn on Wi-Fi to sync.** A sync that comes due while the Wi-Fi is off turns it on, syncs and
-  turns it off again. The status line says "Turning on Wi-Fi" meanwhile.
+  turns it off again.
 
 The worker learns about the network from the app: the network is up when the Wi-Fi has an
 address (`Lifecycle::NetworkUp`) and down when InoInk turns the Wi-Fi off (`NetworkDown`). On the
@@ -96,8 +97,9 @@ Kobo it starts with the network down, so the launch sync waits for the address.
 - At launch, when it was on in the Kobo interface (the launcher passes `INOINK_WIFI`).
 - At wake, when the user had it on before sleep.
 - When the user taps the Wi-Fi icon.
+- When the user taps sync without a network.
 - With "Turn on Wi-Fi to sync" only, when a sync comes due without a network: at launch, at
-  wake, a tap on sync, the fetch after a bulk mark-read, and changes made offline (at most every
+  wake, the fetch after a bulk mark-read, and changes made offline (at most every
   15 minutes; otherwise they wait for the next connection). Nothing else turns it on: opening an
   article that is not downloaded, a link or Load original page needs the Wi-Fi to be on already.
 
@@ -158,7 +160,8 @@ Automated (`crates/inoink/tests/lifecycle.rs`, simulated Inoreader):
 - `flapping_network_events_coalesce_into_one_sync`, `local_changes_are_debounced_into_one_request_batch`.
 - `suspend_cancels_work_and_quiesces_before_the_deadline`, `a_hung_network_cannot_hold_up_suspend_beyond_the_deadline`.
 - `ui_reads_and_writes_never_wait_for_a_slow_sync`: the page-turn rule.
-- `wait_holds_syncs_until_the_network_is_up_and_never_asks_for_wifi`: Wait, including a tapped sync.
+- `wait_holds_automatic_syncs_until_the_network_is_up`: Wait never asks for the Wi-Fi on its own.
+- `a_tapped_sync_turns_the_wifi_on_even_with_wait`, `a_tapped_sync_with_wait_gives_up_and_respects_the_user`: a tapped sync asks once, hands the Wi-Fi back, times out and respects the user switching it off.
 - `turn_on_asks_for_wifi_and_hands_it_back_after_the_sync`, `turn_on_keeps_the_wifi_for_changes_made_during_the_sync`, `turn_on_gives_up_when_no_connection_comes`, `turn_on_connects_for_local_changes_at_most_every_interval`, `turning_wifi_off_while_connecting_is_respected`, `switching_to_wait_hands_the_wifi_back`, `switching_to_turn_on_connects_for_a_waiting_sync`: Wi-Fi rules 2 and 4 on the worker's side.
 - `three_failures_in_a_row_stop_automatic_syncs_until_a_tap_or_a_wake`, `a_wake_resets_the_failure_count`, `a_success_resets_the_failure_count`, `connections_that_never_come_count_as_failures`.
 

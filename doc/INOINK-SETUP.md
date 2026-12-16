@@ -374,9 +374,10 @@ entry. Highlights and notes made on the Kobo live only in its database: export t
   The sync icon shows a dot and turns while a sync runs; the main menu and Main menu > Status show when the last sync was (Synced just now, 5 min ago, 2 h ago, yesterday, then the date, such as Nov 14).
 - InoInk syncs when it starts, wakes or gets a network connection (at most every 15 minutes), and
   sends your changes a few seconds after you make them; there is no timer keeping the Kobo awake.
-  While the Wi-Fi is off, a sync waits for it (Main menu > Settings > Sync without Wi-Fi > Wait for
-  Wi-Fi, the default), or turns it on for the sync and off again afterwards (Turn on Wi-Fi to
-  sync; it only turns off Wi-Fi it turned on itself). After 3 failed syncs in a row InoInk stops
+  Tapping sync while the Wi-Fi is off turns it on for the sync and off again afterwards. A sync
+  that comes due on its own waits for the Wi-Fi (Main menu > Settings > Automatic sync Wi-Fi >
+  Wait for Wi-Fi, the default), or turns it on too (Turn on Wi-Fi to sync). InoInk only turns off
+  Wi-Fi it turned on itself. After 3 failed syncs in a row InoInk stops
   syncing on its own until the Kobo wakes or you tap sync. Timers, Wi-Fi rules and storage
   writes: [INOINK-POWER.md](INOINK-POWER.md).
   A sync with nothing new costs one Inoreader request. Settings > Inoreader API budget shows

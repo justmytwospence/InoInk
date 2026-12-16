@@ -157,7 +157,7 @@ fn settings_entries(context: &Context) -> Vec<EntryKind> {
         ),
     ];
     entries.push(EntryKind::SubMenu("Sleep screen".into(), sleep_screen_entries(context)));
-    entries.push(EntryKind::SubMenu("Sync without Wi-Fi".into(), wifi_policy_entries(context)));
+    entries.push(EntryKind::SubMenu("Automatic sync Wi-Fi".into(), wifi_policy_entries(context)));
     entries.push(EntryKind::SubMenu(
         "Offline storage".into(),
         [256u64, 512, 1024, 2048].iter().map(|b| EntryKind::RadioButton(format!("{b} MB"), EntryId::InoInk(InoInkEntry::CacheBudget(*b)), s.cache_budget_mb == *b)).collect(),

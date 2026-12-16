@@ -467,7 +467,7 @@ fn main() -> Result<(), Error> {
                 },
                 Event::Sync(ref u) => {
                     context.inoink.apply(u);
-                    // "Turn on Wi-Fi to sync": switch the simulated Wi-Fi as the Kobo app does.
+                    // A sync asks for the Wi-Fi: switch the simulated Wi-Fi as the Kobo app does.
                     if let plato_core::inoink::runtime::Update::Wifi(on) = u {
                         if *on && !context.settings.wifi {
                             context.wifi_for_sync = true;

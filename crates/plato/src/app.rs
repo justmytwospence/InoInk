@@ -282,7 +282,7 @@ fn set_wifi(enable: bool, context: &mut Context, tx: &Sender<Event>) {
     switch_wifi(enable, context, tx);
 }
 
-/// A sync asks for the Wi-Fi ("Turn on Wi-Fi to sync") or is done with it. InoInk turns it on
+/// A sync asks for the Wi-Fi (a tapped one, or any with "Turn on Wi-Fi to sync") or is done with it. InoInk turns it on
 /// only when it is off, and off again only when it turned it on for a sync.
 fn wifi_for_sync(enable: bool, context: &mut Context, tx: &Sender<Event>) {
     if enable && !context.settings.wifi && !context.shared {
@@ -1020,10 +1020,6 @@ pub fn run() -> Result<(), Error> {
                     if !(*on && sleeping) {
                         wifi_for_sync(*on, &mut context, &tx);
                     }
-                }
-                if let plato_core::inoink::runtime::Update::WaitingForWifi = u {
-                    let m = if context.settings.wifi { "Syncing once the Wi-Fi connects" } else { "Turn on Wi-Fi to sync" };
-                    show_notification(view.as_mut(), m.to_string(), &tx, &mut rq, &mut context);
                 }
                 if let plato_core::inoink::runtime::Update::Cached(id, _) = u {
                     if let Some((open, mode)) = context.inoink.opening {

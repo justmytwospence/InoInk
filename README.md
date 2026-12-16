@@ -239,9 +239,10 @@ More detail, including security notes and everyday use: [doc/INOINK-SETUP.md](do
   between it and the headlines, the page indicator: one segment per page while they fit across the screen, otherwise a line; either way only the
   page shown is dark.
 - **Sync:** InoInk syncs on its own when it starts, wakes or gets a network connection, and sends
-  your changes a few seconds after you make them. While the Wi-Fi is off a sync waits for it, or,
-  with Settings > Sync without Wi-Fi > Turn on Wi-Fi to sync, turns it on and off again
-  afterwards. After 3 failed syncs in a row it waits for a wake or your tap. Tap the sync icon to sync now; it shows a dot
+  your changes a few seconds after you make them. Tapping sync turns the Wi-Fi on for the sync
+  when it is off, and off again afterwards. While the Wi-Fi is off a sync that comes due on its
+  own waits for it, or, with Settings > Automatic sync Wi-Fi > Turn on Wi-Fi to sync, does the
+  same. After 3 failed syncs in a row it waits for a wake or your tap. Tap the sync icon to sync now; it shows a dot
   and turns while a sync runs. the main menu shows when the last sync was ("Synced 5 min ago"), and Settings > Inoreader
   API budget today's requests.
 - **Article:** tap the middle of the page to show the action bars (Aa, Star, Archive, More above; Back at the bottom left).
