@@ -1088,3 +1088,118 @@ fn extracted_versions_count_as_done_after_upgrade() {
     let store = Store::open(&path, "acct").unwrap();
     assert_eq!(store.article_full_text(ArticleId(1)).unwrap().0, ArticleFullText::Done);
 }
+
+/// Writes `bytes` as the downloaded asset of `url` for article `id`; returns its `assets/...` source.
+fn put_asset(cache: &Cache, id: u64, url: &str, ext: &str, bytes: &[u8]) -> String {
+    let dir = cache.article_dir(ArticleId(id)).join("assets");
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = format!("{}.{ext}", asset_name(url));
+    std::fs::write(dir.join(&name), bytes).unwrap();
+    format!("assets/{name}")
+}
+
+fn listing(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+    let mut out: Vec<_> = walk(dir)
+        .into_iter()
+        .map(|p| {
+            let n = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            (p, n)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        }
+        out.push(p);
+    }
+    out
+}
+
+#[test]
+fn cover_thumbnail_fits_the_first_photo_of_the_article() {
+    let (_d, _store, cache) = setup();
+    let photo = put_asset(&cache, 1, "https://x/photo.png", "png", &png(800, 500, [10, 200, 30]));
+    let jpg = put_asset(&cache, 1, "https://x/photo.jpg", "jpg", &jpeg(600, 900));
+    let before = listing(cache.root());
+    let t = cache.cover_thumbnail(ArticleId(1), std::slice::from_ref(&photo), 400, 300).expect("a cover");
+    assert_eq!(t.dimensions(), (400, 250), "fits the box, keeps its shape");
+    assert_eq!(t.get_pixel(200, 120).0, [10, 200, 30, 255]);
+    let t = cache.cover_thumbnail(ArticleId(1), std::slice::from_ref(&photo), 5000, 5000).unwrap();
+    assert!(t.width() <= 1200 && t.height() <= 1200, "{:?}", t.dimensions());
+    // A JPEG too.
+    assert_eq!(cache.cover_thumbnail(ArticleId(1), &[jpg], 300, 300).unwrap().dimensions(), (200, 300));
+    // Nothing for a zero box, another article or nothing at all.
+    assert!(cache.cover_thumbnail(ArticleId(1), std::slice::from_ref(&photo), 0, 300).is_none());
+    assert!(cache.cover_thumbnail(ArticleId(2), std::slice::from_ref(&photo), 400, 300).is_none());
+    assert!(cache.cover_thumbnail(ArticleId(1), &[], 400, 300).is_none());
+    // Reading writes nothing.
+    assert_eq!(listing(cache.root()), before);
+}
+
+#[test]
+fn cover_thumbnail_skips_icons_strips_missing_and_broken_files() {
+    let (_d, _store, cache) = setup();
+    let icon = put_asset(&cache, 1, "https://x/icon.png", "png", &png(100, 100, [0, 0, 0]));
+    let strip = put_asset(&cache, 1, "https://x/strip.png", "png", &png(1000, 200, [0, 0, 0]));
+    let broken = put_asset(&cache, 1, "https://x/broken.png", "png", b"not an image");
+    let missing = format!("assets/{}.png", asset_name("https://x/missing.png"));
+    let photo = put_asset(&cache, 1, "https://x/photo.png", "png", &png(640, 480, [1, 2, 3]));
+    assert_eq!(
+        cache
+            .cover_thumbnail(ArticleId(1), &[missing.clone(), icon.clone(), broken.clone(), photo.clone()], 320, 320)
+            .unwrap()
+            .dimensions(),
+        (320, 240)
+    );
+    // At most four are looked at.
+    assert!(cache.cover_thumbnail(ArticleId(1), &[missing, icon, strip, broken, photo], 320, 320).is_none());
+}
+
+#[test]
+fn cover_thumbnail_refuses_paths_outside_the_articles_assets() {
+    let (d, _store, cache) = setup();
+    let photo = put_asset(&cache, 1, "https://x/photo.png", "png", &png(800, 500, [0, 0, 0]));
+    let name = photo.trim_start_matches("assets/").to_string();
+    let stem = name.trim_end_matches(".png").to_string();
+    for bad in [
+        format!("assets/../assets/{name}"),
+        format!("/{}", cache.article_dir(ArticleId(1)).join("assets").join(&name).display()),
+        name.clone(),
+        format!("assets/{}.png", stem.to_uppercase()),
+        format!("assets/{stem}.gif"),
+        format!("assets/{stem}.png.png"),
+        format!("assets/sub/{name}"),
+        "assets/".to_string(),
+    ] {
+        assert!(cache.cover_thumbnail(ArticleId(1), std::slice::from_ref(&bad), 400, 300).is_none(), "{bad}");
+    }
+    // A symlink to a picture elsewhere is not followed.
+    let outside = d.path().join("outside.png");
+    std::fs::write(&outside, png(800, 500, [0, 0, 0])).unwrap();
+    let link = format!("{}.png", asset_name("https://x/link.png"));
+    std::os::unix::fs::symlink(&outside, cache.article_dir(ArticleId(1)).join("assets").join(&link)).unwrap();
+    assert!(cache.cover_thumbnail(ArticleId(1), &[format!("assets/{link}")], 400, 300).is_none());
+    // Nor a symlinked article folder.
+    std::os::unix::fs::symlink(cache.article_dir(ArticleId(1)), cache.article_dir(ArticleId(3))).unwrap();
+    assert!(cache.cover_thumbnail(ArticleId(3), &[photo], 400, 300).is_none());
+}
+
+#[test]
+fn cover_thumbnail_stops_at_its_read_budget() {
+    let (_d, _store, cache) = setup();
+    let mut big = png(800, 500, [0, 0, 0]);
+    big.resize(9 * 1024 * 1024, 0);
+    let big = put_asset(&cache, 1, "https://x/big.png", "png", &big);
+    let photo = put_asset(&cache, 1, "https://x/photo.png", "png", &png(800, 500, [0, 0, 0]));
+    assert!(cache.cover_thumbnail(ArticleId(1), &[big, photo.clone()], 400, 300).is_none());
+    // A header claiming a huge picture is skipped before decoding.
+    let huge = put_asset(&cache, 1, "https://x/huge.png", "png", &png(2000, 2600, [0, 0, 0]));
+    assert!(cache.cover_thumbnail(ArticleId(1), &[huge, photo], 400, 300).is_some());
+}
