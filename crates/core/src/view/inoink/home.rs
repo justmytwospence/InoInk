@@ -927,12 +927,8 @@ impl InoInkHome {
         let dpi = CURRENT_DEVICE.dpi;
         // The list, then the page indicator in a band of its own, then the footer under its rule.
         let band = *self.children[PAGES].rect();
-        self.children[PAGES] = if total > 1 {
-            // Lined up with the headlines' text.
-            Box::new(PageProgress::new(band, page - 1, total).inset(scale_by_dpi(38.0, dpi) as i32))
-        } else {
-            Box::new(Filler::new(band, WHITE))
-        };
+        // A one-page list gets one solid segment, aligned with the headlines like any other list.
+        self.children[PAGES] = Box::new(PageProgress::new(band, page - 1, total).inset(scale_by_dpi(38.0, dpi) as i32));
         rq.add(RenderData::new(self.children[PAGES].id(), band, UpdateMode::Gui));
         // Footer menus open above the page indicator, leaving it in view.
         let menu_y = band.min.y;

@@ -220,6 +220,27 @@ fn read_later_shows_starred_newest_first() {
 }
 
 #[test]
+fn one_page_of_read_later_draws_one_solid_segment_below_the_chips() {
+    use plato_core::view::inoink::page_progress::PageProgress;
+    let mut e = env();
+    e.context.inoink.set_tab(Tab::Saved);
+    let home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut RenderQueue::new(), &mut e.context);
+    assert_eq!(home.page_status(), (1, 1, false));
+    assert!(chip_labels(&home).is_some());
+    let band = home.child(locate::<PageProgress>(&home).expect("page indicator"));
+    let rect = *band.rect();
+    let mut fb = Pixmap::new(rect.max.x as u32, rect.max.y as u32, 1);
+    band.render(&mut fb, rect, &mut e.context.fonts);
+    let dpi = f32::from(plato_core::device::CURRENT_DEVICE.dpi);
+    let inset = (38.0 * dpi / 300.0).round() as i32;
+    let y = rect.max.y - (16.0 * dpi / 300.0).round() as i32;
+    for x in rect.min.x..rect.max.x {
+        let inside = (rect.min.x + inset..rect.max.x - inset).contains(&x);
+        assert_eq!(fb.get_pixel(x as u32, y as u32).gray(), if inside { 0 } else { 255 }, "x={x}");
+    }
+}
+
+#[test]
 fn opening_builds_a_reading_queue() {
     let mut e = env();
     let mut rq = RenderQueue::new();
