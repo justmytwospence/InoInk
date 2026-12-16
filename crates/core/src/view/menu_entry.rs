@@ -7,7 +7,7 @@ use super::icon::ICONS_PIXMAPS;
 use crate::input::{DeviceEvent, FingerStatus};
 use crate::gesture::GestureEvent;
 use crate::font::{Fonts, font_from_style, NORMAL_STYLE, SPECIAL_STYLE, TITLE_STYLE};
-use crate::color::{BLACK, GRAY14, TEXT_NORMAL, TEXT_INVERTED_HARD};
+use crate::color::{TEXT_NORMAL, TEXT_INVERTED_HARD};
 use crate::context::Context;
 
 pub struct MenuEntry {
@@ -158,8 +158,6 @@ impl View for MenuEntry {
 
         let scheme = if self.active {
             TEXT_INVERTED_HARD
-        } else if header {
-            [GRAY14, BLACK, BLACK]
         } else {
             TEXT_NORMAL
         };

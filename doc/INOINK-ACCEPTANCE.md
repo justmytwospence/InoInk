@@ -245,8 +245,8 @@ that was merged.
 | Bundled reading fonts: Libron, NV Bitter, NV Jost and NV Literata appear in Aa > Font, set body text with italic and bold, and survive a restart; side-by-side with Libertinus Serif | NOT RUN |
 | Libron is the font of new settings and of the Default preset; an existing setup keeps its saved font | NOT RUN |
 | Underlined and dotted highlights and Inoreader's annotations break around descenders (g, p, y) like links do, also after a partial redraw | NOT RUN |
-| Footer and link menus: Show, Group by, Sort by, Select and a link's host read as shaded bold headings; tapping one leaves the menu open | NOT RUN |
-| Reader top bar: a long title runs up to the first button before its ellipsis | NOT RUN |
+| Footer and link menus: Show, Group by, Sort by, Select and a link's host are bold on white with a divider separating them from the choices; tapping a heading leaves the menu open | NOT RUN |
+| Reader top bar: a long title is bold and runs up to the first button before its ellipsis | NOT RUN |
 | The larger bookmark ribbon on a headline saves with a tap anywhere in the right strip, including near its left edge, without opening the article | NOT RUN |
 | Mark all read from a later page of the Newsfeed: the list returns to page 1 with the saved articles and the page count right away, before the refill arrives | NOT RUN |
 | Aa panel live drag: dragging size, line spacing and margins reflows the page above the panel without lag building up; ghosting during the drag is acceptable and gone after the release refresh; the first word of the page stays on it | NOT RUN |

@@ -32,7 +32,7 @@ fn title_left(bar: Rectangle, right: i32) -> i32 {
 }
 
 fn title_label(bar: Rectangle, right: i32, text: String) -> Label {
-    Label::new(rect![title_left(bar, right), bar.min.y, right, bar.max.y], text, Align::Left(0)).cap_centered().full_width()
+    Label::new(rect![title_left(bar, right), bar.min.y, right, bar.max.y], text, Align::Left(0)).bold().full_width()
 }
 
 impl ArticleBar {

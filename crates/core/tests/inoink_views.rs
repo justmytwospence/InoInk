@@ -1013,11 +1013,11 @@ fn comments_button_shows_count_and_article_return() {
 
 #[test]
 fn the_reader_title_runs_up_to_the_first_button() {
-    use plato_core::font::{font_from_style, NORMAL_STYLE};
+    use plato_core::font::{font_from_style, TITLE_STYLE};
     use plato_core::view::label::Label;
     let mut e = env();
     let dpi = plato_core::device::CURRENT_DEVICE.dpi;
-    let em = font_from_style(&mut e.context.fonts, &NORMAL_STYLE, dpi).em() as i32;
+    let em = font_from_style(&mut e.context.fonts, &TITLE_STYLE, dpi).em() as i32;
     let bar_rect = Rectangle::new(Point::new(0, 0), Point::new(1264, 121));
     for switch in [None, Some((DocKind::Article, Some(42)))] {
         let probe = ArticleBar::new(bar_rect, ArticleId(42), String::new(), false, switch, &mut e.context);
@@ -1028,12 +1028,12 @@ fn the_reader_title_runs_up_to_the_first_button() {
         for c in "Typography of a reading bar ".chars().cycle() {
             let mut t = fits.clone();
             t.push(c);
-            if font_from_style(&mut e.context.fonts, &NORMAL_STYLE, dpi).plan(&t, None, None).width > width - em / 4 {
+            if font_from_style(&mut e.context.fonts, &TITLE_STYLE, dpi).plan(&t, None, None).width > width - em / 4 {
                 break;
             }
             fits = t;
         }
-        assert!(font_from_style(&mut e.context.fonts, &NORMAL_STYLE, dpi).plan(&fits, None, None).width > width - em, "{switch:?}: the probe needs the last em");
+        assert!(font_from_style(&mut e.context.fonts, &TITLE_STYLE, dpi).plan(&fits, None, None).width > width - em, "{switch:?}: the probe needs the last em");
         for (title, whole) in [(fits.clone(), true), (fits.repeat(3), false)] {
             let bar = ArticleBar::new(bar_rect, ArticleId(42), title, false, switch, &mut e.context);
             let label = bar.children().iter().filter_map(|c| c.downcast_ref::<Label>()).min_by_key(|l| l.rect().min.x).unwrap();
@@ -1044,7 +1044,12 @@ fn the_reader_title_runs_up_to_the_first_button() {
             assert!(last < r.max.x - em / 4 + 1, "{switch:?}: clear of the buttons");
             // A longer title is cut at a word, with an ellipsis, still clear of the buttons.
             if whole {
-                assert!(last > r.min.x + width - em, "{switch:?}: the whole title shows ({last})");
+                let mut expected = Pixmap::new(1264, 121, 1);
+                let font = font_from_style(&mut e.context.fonts, &TITLE_STYLE, dpi);
+                let baseline = r.max.y - (r.height() as i32 - font.x_heights.1 as i32) / 2;
+                let plan = font.plan(&fits, None, None);
+                font.render(&mut expected, plato_core::color::BLACK, &plan, Point::new(r.min.x, baseline));
+                assert!(fb.data == expected.data, "{switch:?}: the whole title shows in bold");
             }
         }
     }
@@ -2130,6 +2135,13 @@ fn menu_headers_are_set_apart_and_inert() {
         let entries: Vec<(Rectangle, EntryKind)> = menu.children().iter().filter_map(|c| c.downcast_ref::<MenuEntry>()).map(|m| (*m.rect(), m.kind().clone())).collect();
         let (header, _) = entries.iter().find(|(_, k)| matches!(k, EntryKind::Header(_))).expect("a header").clone();
         assert!(!entries.iter().any(|(_, k)| matches!(k, EntryKind::Message(..))), "{id:?}: no plain messages");
+        let mut fb = Pixmap::new(1264, 1680, 1);
+        for child in menu.children() {
+            child.render(&mut fb, *child.rect(), &mut e.context.fonts);
+        }
+        let x = header.center().x as u32;
+        assert_eq!(fb.get_pixel(x, (header.max.y - 2) as u32).gray(), 255, "{id:?}: white heading");
+        assert!(fb.get_pixel(x, header.max.y as u32).gray() < 255, "{id:?}: divider below heading");
         for evt in [Event::Gesture(Gest::Tap(header.center())), Event::Gesture(Gest::HoldFingerShort(header.center(), 0))] {
             let mut bus = VecDeque::new();
             plato_core::view::handle_event(&mut home, &evt, &e.tx, &mut bus, &mut RenderQueue::new(), &mut e.context);

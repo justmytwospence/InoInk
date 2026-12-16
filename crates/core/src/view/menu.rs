@@ -117,6 +117,13 @@ impl Menu {
             entries.push(EntryKind::More(more));
         }
 
+        // Separate the heading from its choices. Footer menus supply their entries in reverse.
+        match entries.as_slice() {
+            [EntryKind::Header(_), next, ..] if !next.is_separator() => entries.insert(1, EntryKind::Separator),
+            [.., prev, EntryKind::Header(_)] if !prev.is_separator() => entries.insert(entries.len() - 1, EntryKind::Separator),
+            _ => (),
+        }
+
         let mut y_pos = y_start + dir * (border_space - border_thickness);
 
         let max_width = 2 * width as i32 / 3;
