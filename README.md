@@ -70,6 +70,7 @@ public API and does not try to match the Inoreader website feature for feature; 
   time left and your place in the list, with ‹ › to open the previous or next article.
 - Highlights and notes: hold a word to highlight it or add a note, shaded, underlined or with a
   dotted underline, in colour on colour screens; Inoreader's own annotations are shown underlined.
+  These underlines break around descenders, as links do.
   More > Export highlights writes yours as Markdown or HTML to `.adds/inoink/exports`, and
   `inoink-cli highlights` prints them as Markdown, HTML or Readwise-style JSON.
 - Return after a jump: after following a footnote or a link inside the article, choosing a heading

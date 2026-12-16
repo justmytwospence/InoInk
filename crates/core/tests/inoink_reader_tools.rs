@@ -1626,21 +1626,21 @@ fn shading_tints_on_colour_screens_and_grays_elsewhere() {
     let word = [Rectangle::new(Point::new(10, 10), Point::new(60, 40))];
     let clip = Rectangle::new(Point::new(0, 0), Point::new(200, 100));
     let mut p = blank();
-    highlight_mark::draw(&mut p, &word, &clip, mark(HighlightStyle::Shaded, HighlightColor::Blue), true);
+    highlight_mark::draw(&mut p, &word, &clip, mark(HighlightStyle::Shaded, HighlightColor::Blue), true, &blank(), Point::new(0, 0));
     assert_eq!(p.get_pixel(20, 20).rgb(), HighlightColor::Blue.tint());
     assert_eq!(p.get_pixel(100, 20).rgb(), [255, 255, 255], "outside the words");
 
     let mut p = blank();
-    highlight_mark::draw(&mut p, &word, &clip, mark(HighlightStyle::Shaded, HighlightColor::Blue), false);
+    highlight_mark::draw(&mut p, &word, &clip, mark(HighlightStyle::Shaded, HighlightColor::Blue), false, &blank(), Point::new(0, 0));
     assert_eq!(p.get_pixel(20, 20).rgb(), [0xDD; 3], "grayscale: the usual gray");
     let mut p = blank();
-    highlight_mark::draw(&mut p, &word, &clip, Mark { noted: true, ..mark(HighlightStyle::Shaded, HighlightColor::Gray) }, false);
+    highlight_mark::draw(&mut p, &word, &clip, Mark { noted: true, ..mark(HighlightStyle::Shaded, HighlightColor::Gray) }, false, &blank(), Point::new(0, 0));
     assert_eq!(p.get_pixel(20, 20).rgb(), [0xBB; 3], "a note shades darker");
 
     // Text under a tint stays as dark as it was.
     let mut p = blank();
     p.draw_rectangle(&Rectangle::new(Point::new(20, 20), Point::new(22, 22)), plato_core::color::BLACK);
-    highlight_mark::draw(&mut p, &word, &clip, mark(HighlightStyle::Shaded, HighlightColor::Yellow), true);
+    highlight_mark::draw(&mut p, &word, &clip, mark(HighlightStyle::Shaded, HighlightColor::Yellow), true, &blank(), Point::new(0, 0));
     assert_eq!(p.get_pixel(21, 21).rgb(), [0, 0, 0]);
 }
 
@@ -1650,17 +1650,53 @@ fn underlines_are_solid_or_dotted_in_the_ink() {
     let clip = Rectangle::new(Point::new(0, 0), Point::new(200, 100));
     let t = highlight_mark::line_thickness(36);
     let mut p = blank();
-    highlight_mark::draw(&mut p, &word, &clip, mark(HighlightStyle::Underline, HighlightColor::Green), true);
+    highlight_mark::draw(&mut p, &word, &clip, mark(HighlightStyle::Underline, HighlightColor::Green), true, &blank(), Point::new(0, 0));
     assert_eq!(p.get_pixel(50, 45).rgb(), HighlightColor::Green.ink());
     assert_eq!(p.get_pixel(50, (46 - t - 1) as u32).rgb(), [255, 255, 255], "only the bottom line");
     let solid = (10..100).filter(|&x| p.get_pixel(x, 45).rgb() != [255, 255, 255]).count();
     assert_eq!(solid, 90);
 
     let mut p = blank();
-    highlight_mark::draw(&mut p, &word, &clip, mark(HighlightStyle::Dotted, HighlightColor::Gray), false);
+    highlight_mark::draw(&mut p, &word, &clip, mark(HighlightStyle::Dotted, HighlightColor::Gray), false, &blank(), Point::new(0, 0));
     let inked = (10..100).filter(|&x| p.get_pixel(x, 45).rgb() == [0, 0, 0]).count();
     assert_eq!(t, 3);
     assert!((20..=40).contains(&inked), "dots, about a third inked: {inked}");
+}
+
+#[test]
+fn underlines_skip_the_ink_of_descenders() {
+    use plato_core::color::BLACK;
+    let word = [Rectangle::new(Point::new(10, 10), Point::new(100, 46))];
+    let clip = Rectangle::new(Point::new(0, 0), Point::new(200, 100));
+    let t = highlight_mark::line_thickness(36);
+    // The page as rendered, drawn 30 px further right and 5 px lower than the screen: a
+    // descender crosses the line at screen x 40..44.
+    let offset = Point::new(30, 5);
+    let mut page = Pixmap::new(300, 200, 1);
+    page.clear(plato_core::color::WHITE);
+    page.draw_rectangle(&Rectangle::new(Point::new(70, 30 + 5), Point::new(74, 46 + 5)), BLACK);
+    let row = |p: &Pixmap| (10..100).map(|x| p.get_pixel(x, 45).rgb() != [255, 255, 255]).collect::<Vec<bool>>();
+    for style in [HighlightStyle::Underline, HighlightStyle::Dotted] {
+        let mut full = blank();
+        highlight_mark::draw(&mut full, &word, &clip, mark(style, HighlightColor::Gray), false, &page, offset);
+        let inked = row(&full);
+        // The gap: the descender widened by the thickness on each side.
+        for x in (40 - t)..(44 + t) {
+            assert!(!inked[(x - 10) as usize], "{style:?}: ink at {x}");
+        }
+        assert!(inked[..(40 - t - 10) as usize].iter().any(|v| *v), "{style:?}: the line before the gap");
+        assert!(inked[(44 + t - 10) as usize..].iter().any(|v| *v), "{style:?}: the line after the gap");
+        // A redraw of only part of the line breaks it in the same places.
+        let mut part = blank();
+        let half = Rectangle::new(Point::new(0, 0), Point::new(50, 100));
+        highlight_mark::draw(&mut part, &word, &half, mark(style, HighlightColor::Gray), false, &page, offset);
+        assert_eq!(row(&part)[..40], inked[..40], "{style:?}");
+        assert!(row(&part)[40..].iter().all(|v| !*v), "{style:?}: nothing outside the clip");
+    }
+    // A page that does not cover the line has nothing to skip.
+    let mut p = blank();
+    highlight_mark::draw(&mut p, &word, &clip, mark(HighlightStyle::Underline, HighlightColor::Gray), false, &page, Point::new(1000, 1000));
+    assert_eq!(row(&p).iter().filter(|v| **v).count(), 90);
 }
 
 fn hold_and_highlight(reader: &mut Reader, e: &mut Env, x: i32) -> usize {

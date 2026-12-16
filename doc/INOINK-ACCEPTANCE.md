@@ -244,6 +244,7 @@ that was merged.
 | Text panel: size, line spacing, margins, font and justification apply to all articles and survive a restart | NOT RUN |
 | Bundled reading fonts: Libron, NV Bitter, NV Jost and NV Literata appear in Aa > Font, set body text with italic and bold, and survive a restart; side-by-side with Libertinus Serif | NOT RUN |
 | Libron is the font of new settings and of the Default preset; an existing setup keeps its saved font | NOT RUN |
+| Underlined and dotted highlights and Inoreader's annotations break around descenders (g, p, y) like links do, also after a partial redraw | NOT RUN |
 | Aa panel live drag: dragging size, line spacing and margins reflows the page above the panel without lag building up; ghosting during the drag is acceptable and gone after the release refresh; the first word of the page stays on it | NOT RUN |
 | Aa panel font picker shows every family in its own face; text preset cards show Aa in each font, apply with one tap, mark changes with an asterisk, Update and Save as new (keyboard) work and survive a restart | NOT RUN |
 | Wi-Fi icon in the top bar follows the connection (no popup) | NOT RUN |

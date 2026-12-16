@@ -29,7 +29,7 @@ use crate::device::CURRENT_DEVICE;
 pub const FONT_SIZES: [u32; 3] = [349, 524, 629];
 
 // The coverage from which a glyph pixel counts as ink for skip-ink underlines.
-const INK_THRESHOLD: u8 = 48;
+pub(crate) const INK_THRESHOLD: u8 = 48;
 
 pub const KEYBOARD_FONT_SIZES: [u32; 2] = [337, 843];
 

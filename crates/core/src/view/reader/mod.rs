@@ -5852,7 +5852,8 @@ impl View for Reader {
                             last_rect = Some(rect);
                         }
                         let mark = crate::view::inoink::highlight_mark::Mark { style: annot.style, color: annot.color, noted: !annot.note.is_empty() };
-                        crate::view::inoink::highlight_mark::draw(fb, &rects, &region_rect, mark, colour);
+                        let offset = chunk.frame.min - chunk.position;
+                        crate::view::inoink::highlight_mark::draw(fb, &rects, &region_rect, mark, colour, pixmap, offset);
                     }
                 }
 
