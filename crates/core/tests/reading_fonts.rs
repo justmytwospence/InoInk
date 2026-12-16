@@ -5,7 +5,8 @@
 use plato_core::document::html::HtmlDocument;
 use plato_core::document::{Document, Location};
 use plato_core::font::{family_names, family_search_path, reading_family_names, FontFamily, BUNDLED_FONTS_PATH, BUNDLED_FONT_FAMILIES};
-use plato_core::settings::{DEFAULT_FONT_FAMILY, DEFAULT_FONT_PATH};
+use plato_core::font::BUILTIN_FONT_FAMILY;
+use plato_core::settings::{Settings, DEFAULT_FONT_FAMILY, DEFAULT_FONT_PATH};
 use std::collections::BTreeSet;
 
 fn repo_root() {
@@ -37,7 +38,8 @@ fn every_bundled_family_has_four_styles() {
 
 #[test]
 fn families_resolve_to_their_directory() {
-    assert_eq!(family_search_path(DEFAULT_FONT_FAMILY, "/mnt/onboard/fonts"), "fonts");
+    assert_eq!(DEFAULT_FONT_FAMILY, "Libron", "new settings read in Libron");
+    assert_eq!(family_search_path(BUILTIN_FONT_FAMILY, "/mnt/onboard/fonts"), "fonts");
     assert_eq!(family_search_path("Libron", "/mnt/onboard/fonts"), BUNDLED_FONTS_PATH);
     assert_eq!(family_search_path("NV Literata", "/mnt/onboard/fonts"), BUNDLED_FONTS_PATH);
     assert_eq!(family_search_path("Bookerly", "/mnt/onboard/fonts"), "/mnt/onboard/fonts");
@@ -48,7 +50,7 @@ fn the_menu_offers_default_bundled_and_user_families() {
     repo_root();
     let missing = reading_family_names("/nonexistent/fonts");
     let mut expected: BTreeSet<String> = BUNDLED_FONT_FAMILIES.iter().map(|f| f.to_string()).collect();
-    expected.insert(DEFAULT_FONT_FAMILY.to_string());
+    expected.insert(BUILTIN_FONT_FAMILY.to_string());
     assert_eq!(missing, expected, "without a user font directory");
 
     let dir = tempfile::tempdir().unwrap();
@@ -85,6 +87,19 @@ fn choosing_a_bundled_family_changes_the_layout() {
         let page = first_page(&mut doc);
         assert_ne!(page, default, "{family} lays out like the default font");
     }
-    doc.set_font_family(DEFAULT_FONT_FAMILY, family_search_path(DEFAULT_FONT_FAMILY, DEFAULT_FONT_PATH));
-    assert_eq!(first_page(&mut doc), default, "back to the default font");
+    doc.set_font_family(BUILTIN_FONT_FAMILY, family_search_path(BUILTIN_FONT_FAMILY, DEFAULT_FONT_PATH));
+    assert_eq!(first_page(&mut doc), default, "back to the built-in font");
+}
+
+#[test]
+fn new_settings_and_the_default_preset_read_in_libron_and_saved_choices_stay() {
+    use plato_core::settings::bundled_text_presets;
+    let s = Settings::default();
+    assert_eq!(s.reader.font_family, "Libron");
+    assert_eq!(bundled_text_presets()[0].font_family, "Libron");
+    // A saved family is kept as it is, Libertinus Serif included.
+    let mut saved = Settings::default();
+    saved.reader.font_family = BUILTIN_FONT_FAMILY.to_string();
+    let back: Settings = toml::from_str(&toml::to_string(&saved).unwrap()).unwrap();
+    assert_eq!(back.reader.font_family, BUILTIN_FONT_FAMILY);
 }

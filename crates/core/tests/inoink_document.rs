@@ -170,6 +170,9 @@ fn footer_reader_keeps_its_source_anchor_and_renders_each_pages_last_line() {
     let progress_height = (32.0 * f32::from(dpi) / 300.0).round() as i32;
     let mut reference = HtmlDocument::new(&path).unwrap();
     reference.set_viewer_stylesheet("css/inoink.css");
+    // The reader's family: the default one, Libron.
+    let family = &context.settings.reader.font_family;
+    reference.set_font_family(family, plato_core::font::family_search_path(family, &context.settings.reader.font_path));
     reference.set_top_reserve((56.0 * dpi as f32 / 300.0).round() as i32);
     for (screen, size) in [(portrait, 14.0), (Rectangle::from((1680, 1264)), 14.0)] {
         if *reader.rect() != screen {

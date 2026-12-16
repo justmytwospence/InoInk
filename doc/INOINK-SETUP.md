@@ -422,8 +422,9 @@ entry. Highlights and notes made on the Kobo live only in its database: export t
   presets, font, size, line spacing, margins, alignment); its
   settings apply to every article. While you drag the size, line spacing or margin slider the page
   above the panel follows (a quick, rougher e-ink update), and letting go redraws the screen
-  cleanly; the word that began the page stays on it. The font menu lists Libertinus Serif (the
-  default), the bundled e-ink fonts Libron, NV Bitter, NV Jost and NV Literata, and the fonts in
+  cleanly; the word that began the page stays on it. The font menu lists the bundled e-ink fonts
+  Libron (the default for new settings; an existing setup keeps its font until you pick Libron in
+  Aa), NV Bitter, NV Jost and NV Literata, Libertinus Serif, and the fonts in
   the Kobo's `fonts` folder (if one of those has the name of a bundled font, the bundled one is
   used), each in its own face.
 - Text presets are the row of cards at the top of the Aa panel: each shows "Aa" in its font and

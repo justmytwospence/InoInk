@@ -469,11 +469,14 @@ pub const BUNDLED_FONTS_PATH: &str = "fonts/reading";
 /// panel next to the default family and the fonts the user added to the font path.
 pub const BUNDLED_FONT_FAMILIES: [&str; 4] = ["Libron", "NV Bitter", "NV Jost", "NV Literata"];
 
-/// The directory to search for a reading font family: the built-in default and the bundled
+/// The family the HTML engine is built with (in `fonts`), used when no other is set.
+pub const BUILTIN_FONT_FAMILY: &str = "Libertinus Serif";
+
+/// The directory to search for a reading font family: the built-in family and the bundled
 /// families come with InoInk (a bundled family wins over a same-named one the user added),
 /// anything else comes from the user's font path.
 pub fn family_search_path<'a>(family_name: &str, user_path: &'a str) -> &'a str {
-    if family_name == crate::settings::DEFAULT_FONT_FAMILY {
+    if family_name == BUILTIN_FONT_FAMILY {
         "fonts"
     } else if BUNDLED_FONT_FAMILIES.contains(&family_name) {
         BUNDLED_FONTS_PATH
@@ -482,7 +485,7 @@ pub fn family_search_path<'a>(family_name: &str, user_path: &'a str) -> &'a str 
     }
 }
 
-/// Every reading font family the Aa panel offers: the default, the bundled families and those
+/// Every reading font family the Aa panel offers: the built-in one, the bundled families and those
 /// found in the user's font path (which may not exist).
 pub fn reading_family_names<P: AsRef<Path>>(user_path: P) -> BTreeSet<String> {
     let mut families = if user_path.as_ref().exists() {
@@ -491,7 +494,7 @@ pub fn reading_family_names<P: AsRef<Path>>(user_path: P) -> BTreeSet<String> {
     } else {
         BTreeSet::new()
     };
-    families.insert(crate::settings::DEFAULT_FONT_FAMILY.to_string());
+    families.insert(BUILTIN_FONT_FAMILY.to_string());
     families.extend(BUNDLED_FONT_FAMILIES.iter().map(|f| f.to_string()));
     families
 }

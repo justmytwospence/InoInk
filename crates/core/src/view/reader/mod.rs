@@ -47,7 +47,7 @@ use crate::view::inoink::article_bar::{ArticleBar, ArticleFooter, FooterStatus};
 use crate::view::inoink::navigation_footer::footer_rect;
 use crate::settings::{ButtonScheme, QueueTitles};
 use crate::settings::{guess_frontlight, FinishedAction, SouthEastCornerAction, BottomRightGestureAction, SouthStripAction, WestStripAction, EastStripAction};
-use crate::settings::{DEFAULT_FONT_FAMILY, DEFAULT_TEXT_ALIGN, DEFAULT_LINE_HEIGHT, DEFAULT_MARGIN_WIDTH};
+use crate::settings::{DEFAULT_TEXT_ALIGN, DEFAULT_LINE_HEIGHT, DEFAULT_MARGIN_WIDTH};
 use crate::settings::{HYPHEN_PENALTY, STRETCH_TOLERANCE};
 use crate::frontlight::LightLevels;
 use crate::gesture::GestureEvent;
@@ -725,7 +725,7 @@ impl Reader {
             let font_family = info.reader.as_ref().and_then(|r| r.font_family.as_ref())
                                   .unwrap_or(&settings.reader.font_family);
 
-            if font_family != DEFAULT_FONT_FAMILY {
+            if font_family != crate::font::BUILTIN_FONT_FAMILY {
                 doc.set_font_family(font_family, family_search_path(font_family, &settings.reader.font_path));
             }
 

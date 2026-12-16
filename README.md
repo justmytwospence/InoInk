@@ -48,8 +48,8 @@ public API and does not try to match the Inoreader website feature for feature; 
   Kobo-style **Aa** panel for font, size, line spacing, margins and alignment, which applies
   to every article. Dragging a slider reflows the page as you go, the font list shows each
   font in its own face, and text presets save a font, size, line spacing and alignment to
-  switch between with one tap. Besides Libertinus Serif (the default) it offers fonts tuned for e-ink,
-  Libron, NV Bitter, NV Jost and NV Literata from Nico Verbruggen's
+  switch between with one tap. It reads in Libron by default and also offers Libertinus Serif,
+  the other fonts tuned for e-ink, NV Bitter, NV Jost and NV Literata, from Nico Verbruggen's
   [eBook Fonts](https://github.com/nicoverbruggen/ebook-fonts), as bundled by
   [Kobalt](https://kobalt.nicoverbruggen.be), and any fonts you copy to the Kobo's `fonts` folder.
 - Math and diagrams: formulas from KaTeX, MathJax, MathML and plain LaTeX are typeset on the Kobo
