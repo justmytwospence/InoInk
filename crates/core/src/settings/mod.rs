@@ -558,6 +558,9 @@ pub struct InoInkSettings {
     pub queue_titles: QueueTitles,
     /// What the screen shows while the Kobo sleeps.
     pub sleep_screen: SleepScreen,
+    /// What it shows when it sleeps with an article open; unset: the same as `sleep_screen`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub article_sleep_screen: Option<SleepScreen>,
     /// What a sync does while the Wi-Fi is off: wait for it, or turn it on for the sync.
     pub wifi_policy: inoink::runtime::WifiPolicy,
     /// How new highlights are drawn: the last style chosen.
@@ -581,10 +584,13 @@ pub enum SleepScreen {
     Picture,
     /// Plato's screen: the logo and "Sleeping", or the image set in `intermissions`.
     Plato,
+    /// For an article only: its publication, headline, lead picture and progress.
+    Magazine,
 }
 
 impl SleepScreen {
-    pub const ALL: [SleepScreen; 4] = [SleepScreen::StatusCard, SleepScreen::CurrentPage, SleepScreen::Picture, SleepScreen::Plato];
+    /// The choices for every screen; Magazine is for articles only.
+    pub const GENERAL: [SleepScreen; 4] = [SleepScreen::StatusCard, SleepScreen::CurrentPage, SleepScreen::Picture, SleepScreen::Plato];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -592,6 +598,7 @@ impl SleepScreen {
             SleepScreen::CurrentPage => "Current page",
             SleepScreen::Picture => "Picture over the page",
             SleepScreen::Plato => "Logo",
+            SleepScreen::Magazine => "Magazine cover",
         }
     }
 }
@@ -616,6 +623,7 @@ impl Default for InoInkSettings {
             mark_read_on_open: false,
             queue_titles: QueueTitles::WithBar,
             sleep_screen: SleepScreen::StatusCard,
+            article_sleep_screen: None,
             wifi_policy: inoink::runtime::WifiPolicy::Wait,
             highlight_style: Default::default(),
             highlight_color: None,

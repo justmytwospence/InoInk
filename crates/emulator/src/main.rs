@@ -329,7 +329,7 @@ fn main() -> Result<(), Error> {
                                             Scancode::C => IntermKind::Share,
                                             _ => unreachable!(),
                                         };
-                                        let interm = Intermission::new(context.fb.rect(), kind, &mut context);
+                                        let interm = Intermission::for_view(context.fb.rect(), kind, view.as_ref(), &mut context);
                                         rq.add(RenderData::new(interm.id(), *interm.rect(), UpdateMode::Full));
                                         view.children_mut().push(Box::new(interm) as Box<dyn View>);
                                     }
@@ -740,6 +740,24 @@ fn main() -> Result<(), Error> {
                     }
                     tour_next = std::time::Instant::now() + Duration::from_millis(200);
                 },
+                TourStep::SleepShot(name, magazine) => {
+                    if let Some(dir) = &opts.shots {
+                        let saved = context.settings.inoink.article_sleep_screen;
+                        if magazine {
+                            context.settings.inoink.article_sleep_screen = Some(plato_core::settings::SleepScreen::Magazine);
+                        }
+                        let rect = context.fb.rect();
+                        let interm = Intermission::for_view(rect, IntermKind::Suspend, view.as_ref(), &mut context);
+                        context.settings.inoink.article_sleep_screen = saved;
+                        let mut fb = plato_core::framebuffer::Pixmap::new(rect.width(), rect.height(), CURRENT_DEVICE.color_samples());
+                        fb.clear(plato_core::color::WHITE);
+                        interm.render(&mut fb, rect, &mut context.fonts);
+                        let path = format!("{}/{}.png", dir, name);
+                        fb.save(&path).map_err(|e| eprintln!("screenshot {}: {:#}", path, e)).ok();
+                        println!("screenshot {}", path);
+                    }
+                    tour_next = std::time::Instant::now() + Duration::from_millis(200);
+                },
                 TourStep::Quit => break 'outer,
             }
         }
@@ -776,6 +794,9 @@ fn main() -> Result<(), Error> {
 
 enum TourStep {
     Wait(u64),
+    /// A screenshot of what sleeping now would show (the article cover when `true`), without
+    /// sleeping or changing the settings.
+    SleepShot(&'static str, bool),
     Tap(i32, i32),
     Send(Event),
     Shot(&'static str),
@@ -865,6 +886,7 @@ fn scripted_tour(rect: Rectangle) -> VecDeque<TourStep> {
     let mut t = VecDeque::new();
     t.push_back(TourStep::Wait(1500));
     t.push_back(TourStep::Shot("01-newsfeed"));
+    t.push_back(TourStep::SleepShot("01a-sleep", false));
     t.push_back(TourStep::Tap(w - (48.0 * dpi) as i32, row_y(2)));
     t.push_back(TourStep::Wait(600));
     t.push_back(TourStep::Shot("02-saved-by-tap"));
@@ -911,6 +933,7 @@ fn scripted_tour(rect: Rectangle) -> VecDeque<TourStep> {
     t.push_back(TourStep::Tap(w / 2, row_y(1) + row / 2));
     t.push_back(TourStep::Wait(1500));
     t.push_back(TourStep::Shot("06-article"));
+    t.push_back(TourStep::SleepShot("06a-sleep-text", true));
     t.push_back(TourStep::Send(Event::OpenDetails(ArticleId(1000))));
     t.push_back(TourStep::Wait(1200));
     t.push_back(TourStep::Shot("06b-details"));
@@ -971,6 +994,7 @@ fn scripted_tour(rect: Rectangle) -> VecDeque<TourStep> {
     t.push_back(TourStep::Send(Event::Gesture(GestureEvent::Swipe { dir: Dir::North, start: pt!(w / 2, 3 * h / 4), end: pt!(w / 2, h / 4) })));
     t.push_back(TourStep::Wait(1500));
     t.push_back(TourStep::Shot("09-next-article"));
+    t.push_back(TourStep::SleepShot("09a-sleep-photo", true));
     // Jump to the last page, then page past it: the end popup opens.
     t.push_back(TourStep::Send(Event::GoTo(usize::MAX)));
     t.push_back(TourStep::Wait(500));

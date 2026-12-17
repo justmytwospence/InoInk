@@ -129,6 +129,8 @@ pub struct Reader {
     text_anchor: Option<(usize, usize)>,
     /// A Details page: the feed its source link opens.
     details_feed: Option<inoink::model::StreamId>,
+    /// An article's first downloaded pictures, for its sleep cover.
+    cover_sources: Vec<String>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -452,6 +454,7 @@ impl Reader {
         });
         let binding = ArticleBinding { id: article.id, version: article.version, content_hash: article.content_hash.clone(), kind: article.kind };
         let is_article = article.kind == crate::view::inoink::actions::DocKind::Article;
+        let cover_sources = if is_article { doc.cover_image_sources() } else { Vec::new() };
         let neighbors = if is_article {
             context.inoink.queue.as_ref().map_or((None, None), |q| {
                 (q.previous_before(article.id), q.next_after(article.id))
@@ -467,6 +470,7 @@ impl Reader {
         };
         let mut reader = Reader::with_document(rect, info, Box::new(doc), Some(hub), footer, context)?;
         reader.article = Some(binding);
+        reader.cover_sources = cover_sources;
         reader.queue_titles = titles;
         // Switched here from the article's other document: Return goes back to it.
         reader.doc_return = context.inoink.doc_return.take().filter(|(id, kind)| *id == article.id && *kind != article.kind).map(|(_, kind)| kind);
@@ -874,6 +878,7 @@ impl Reader {
                 live_text: None,
                 text_anchor: None,
                 details_feed: None,
+                cover_sources: Vec::new(),
             })
         })
     }
@@ -957,6 +962,7 @@ impl Reader {
             live_text: None,
             text_anchor: None,
             details_feed: None,
+            cover_sources: Vec::new(),
         }
     }
 
@@ -4000,6 +4006,16 @@ impl Reader {
         let plan = font.plan(&title, Some((self.rect.width() as i32 - 2 * pad).max(0)), None);
         let x = self.rect.min.x + (self.rect.width() as i32 - plan.width) / 2;
         font.render(fb, BLACK, &plan, pt!(x, y + x_height / 2));
+    }
+
+    /// The article shown, how far it is read (0 to 1) and its first pictures, for its sleep cover.
+    /// `None` for comments, linked pages and other documents.
+    pub fn sleep_article(&self) -> Option<(ArticleId, f32, &[String])> {
+        if !self.is_article() {
+            return None;
+        }
+        let id = self.article.as_ref()?.id;
+        Some((id, self.progress.clamp(0.0, 1.0), &self.cover_sources))
     }
 
     fn is_article(&self) -> bool {

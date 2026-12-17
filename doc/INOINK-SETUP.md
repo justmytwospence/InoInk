@@ -529,6 +529,21 @@ Main menu > Settings > Sleep screen chooses what the Kobo shows while it sleeps:
 - **Logo**: Plato's screen, "Sleeping" with the logo, or the image named under
   `[intermissions]` in `.adds/inoink/data/Settings.toml`.
 
+Main menu > Settings > Article sleep screen chooses what it shows instead when the Kobo sleeps
+with an article open (not its comments, a linked page, Details or the list):
+
+- **Same as general** (the default): whatever Sleep screen says.
+- **Magazine cover**: the publication over a rule, the article's first downloaded photo, the
+  headline in large type, and at the bottom "Sleeping" with how far you have read (as the
+  article's footer says). The photo is the first picture of the article version you have open
+  that is at least 320 pixels on its long side and not a thin strip; icons, formulas and
+  pictures not downloaded are skipped. Without one the headline fills the cover. Anyone who
+  sees the Kobo sees the headline, so this is off until you choose it.
+- **Status card**, **Current page**, **Picture over the page** or **Logo**, as above, only for
+  articles.
+
+Choose Same as general to go back.
+
 Powering off (holding the power button, a nearly empty battery, or the automatic power-off after
 days asleep) shows the status card in white on black with "Powered off", whichever is chosen
 above, except Logo, which keeps Plato's dark "Powered off" screen.
@@ -537,7 +552,10 @@ The screens are drawn from what is already on the Kobo: the counts and the time 
 from its database and the battery level. Going to sleep never turns on the Wi-Fi, downloads or
 writes anything for them. Each screen is shown with a full refresh, which also clears ghosting
 from the page. The choice is saved in `Settings.toml` as
-`sleep-screen` (`status-card`, `current-page`, `picture` or `plato`) under `[inoink]`.
+`sleep-screen` (`status-card`, `current-page`, `picture` or `plato`) under `[inoink]`, and the
+article choice as `article-sleep-screen` (`magazine` or one of those; absent for Same as general).
+The magazine cover reads at most four of the article's downloaded pictures (8 MB in all) from
+the Kobo; it downloads and keeps nothing.
 
 ## Karakeep
 

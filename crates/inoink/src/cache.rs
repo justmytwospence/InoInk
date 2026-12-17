@@ -214,6 +214,71 @@ impl Cache {
         self.article_dir(id).join(format!("v{version}.html"))
     }
 
+    /// A picture for an article's sleep cover: the first of `sources` (the `assets/...` images of
+    /// the open version, in document order) that is a downloaded photo of reasonable shape,
+    /// scaled to fit `max_width` x `max_height` (at most 1200 x 1200). Reads at most four files
+    /// and 8 MiB from this article's own asset folder; never downloads or writes anything.
+    pub fn cover_thumbnail(&self, id: ArticleId, sources: &[String], max_width: u32, max_height: u32) -> Option<image::RgbaImage> {
+        use image::{ImageFormat, ImageReader};
+        use std::io::{Cursor, Read};
+        const BUDGET: u64 = 8 * 1024 * 1024;
+        if max_width == 0 || max_height == 0 {
+            return None;
+        }
+        let root = fs::canonicalize(&self.dir).ok()?;
+        let dir = self.article_dir(id);
+        let assets = dir.join("assets");
+        for p in [&dir, &assets] {
+            let m = fs::symlink_metadata(p).ok()?;
+            if !m.is_dir() {
+                return None;
+            }
+        }
+        let assets = fs::canonicalize(&assets).ok()?;
+        if !assets.starts_with(&root) {
+            return None;
+        }
+        let mut budget = BUDGET;
+        for src in sources.iter().take(4) {
+            let Some((stem, ext)) = src.strip_prefix("assets/").and_then(|n| n.rsplit_once('.')) else { continue };
+            if stem.len() != 32 || !stem.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                continue;
+            }
+            let format = match ext {
+                "png" => ImageFormat::Png,
+                "jpg" => ImageFormat::Jpeg,
+                _ => continue,
+            };
+            let path = assets.join(format!("{stem}.{ext}"));
+            // Not a symlink, not a directory: only a plain file of this folder.
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            if meta.len() > budget {
+                return None;
+            }
+            budget -= meta.len();
+            let mut bytes = Vec::new();
+            let Ok(file) = File::open(&path) else { continue };
+            if file.take(meta.len()).read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            let Ok((w, h)) = ImageReader::with_format(Cursor::new(&bytes), format).into_dimensions() else { continue };
+            let (short, long) = (w.min(h), w.max(h));
+            if w > 1800 || h > 2400 || short < 160 || long < 320 || long > 3 * short {
+                continue;
+            }
+            let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(32 * 1024 * 1024);
+            reader.limits(limits);
+            let img = reader.decode().ok()?;
+            return Some(img.thumbnail(max_width.min(1200), max_height.min(1200)).to_rgba8());
+        }
+        None
+    }
+
     fn rel_dir(&self, id: ArticleId) -> String {
         format!("{:016x}", id.0)
     }

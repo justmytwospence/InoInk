@@ -11,7 +11,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use chrono::{Local, TimeZone};
-use inoink::model::{ArticleQuery, Collection};
+use inoink::model::{ArticleId, ArticleQuery, Collection};
 use inoink::runtime::SyncStatus;
 use rand_core::RngCore;
 
@@ -19,7 +19,7 @@ use crate::battery::Status as BatteryStatus;
 use crate::color::{Color, BLACK, GRAY06, GRAY10, WHITE};
 use crate::context::Context;
 use crate::device::CURRENT_DEVICE;
-use crate::font::{font_from_style, Font, Fonts, MD_KIND, NORMAL_STYLE, DISPLAY_STYLE, TITLE_STYLE};
+use crate::font::{font_from_style, Font, Fonts, RenderPlan, MD_KIND, NORMAL_STYLE, DISPLAY_STYLE, TITLE_STYLE};
 use crate::framebuffer::Framebuffer;
 use crate::geom::{BorderSpec, CornerSpec, Rectangle};
 use crate::unit::scale_by_dpi;
@@ -383,6 +383,172 @@ pub fn render_label(fb: &mut dyn Framebuffer, fonts: &mut Fonts, rect: &Rectangl
     let thick = scale_by_dpi(THICKNESS_MEDIUM, dpi) as u16;
     fb.draw_rounded_rectangle_with_border(&pill, &CornerSpec::Uniform(h / 2), &BorderSpec { thickness: thick, color: BLACK }, &WHITE);
     f.render(fb, BLACK, &plan, pt!(left + em, pill.min.y + (h - lh) / 2 + asc));
+}
+
+/// What an article's magazine cover shows, gathered when the Kobo goes to sleep.
+#[derive(Debug, Clone)]
+pub struct ArticleCover {
+    pub publication: String,
+    pub headline: String,
+    /// How far the article is read, as the reader's footer says.
+    pub percent: u8,
+    /// The article's lead picture, fitted to its place on the cover.
+    pub picture: Option<Picture>,
+}
+
+fn collapse(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The cover of the open article `id`, read `progress` (0 to 1) through, from the local database
+/// and the first suitable picture among `sources` (`assets/...`, in reading order). `None`
+/// when the article cannot be read.
+pub fn gather_article(context: &Context, rect: &Rectangle, id: ArticleId, progress: f32, sources: &[String]) -> Option<ArticleCover> {
+    let rec = context.inoink.store()?.article_record(id).ok()??;
+    let publication = Some(collapse(&rec.origin_title)).filter(|t| !t.is_empty()).unwrap_or_else(|| "InoInk".into());
+    let headline = Some(collapse(&rec.title)).filter(|t| !t.is_empty()).unwrap_or_else(|| "Untitled article".into());
+    let percent = (progress.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let art = cover_layout(rect, CURRENT_DEVICE.dpi).art;
+    let picture = (art.width() >= MIN_ART && art.height() >= MIN_ART)
+        .then(|| context.inoink.cache.cover_thumbnail(id, sources, art.width(), art.height()))
+        .flatten()
+        .map(|img| Picture { width: img.width(), height: img.height(), rgba: img.into_raw() });
+    Some(ArticleCover { publication, headline, percent, picture })
+}
+
+/// Below this (pixels on a side) a cover has no picture.
+const MIN_ART: u32 = 96;
+
+/// Where the parts of a magazine cover go.
+struct CoverLayout {
+    masthead: Rectangle,
+    middle: Rectangle,
+    art: Rectangle,
+    title: Rectangle,
+    footer: Rectangle,
+    /// Between the picture and the headline.
+    gap: i32,
+    portrait: bool,
+}
+
+fn cover_layout(rect: &Rectangle, dpi: u16) -> CoverLayout {
+    let (w, h) = (rect.width() as i32, rect.height() as i32);
+    let m = w.min(h) * 6 / 100;
+    let band = (scale_by_dpi(72.0, dpi) as i32 + m / 2).min(h / 5);
+    let (x0, x1) = (rect.min.x + m, rect.max.x - m);
+    let masthead = rect![x0, rect.min.y + m, x1, rect.min.y + m + band];
+    let footer = rect![x0, rect.max.y - m - band, x1, rect.max.y - m];
+    let middle = rect![x0, masthead.max.y + m / 2, x1, (footer.min.y - m / 2).max(masthead.max.y + m / 2)];
+    let (mw, mh) = (middle.width() as i32, middle.height() as i32);
+    let (art, title) = if h >= w {
+        let split = middle.min.y + mh * 52 / 100;
+        (rect![x0, middle.min.y, x1, split], rect![x0, (split + m / 2).min(middle.max.y), x1, middle.max.y])
+    } else {
+        let split = middle.min.x + mw * 46 / 100;
+        (rect![middle.min.x, middle.min.y, split, middle.max.y], rect![(split + m / 2).min(middle.max.x), middle.min.y, middle.max.x, middle.max.y])
+    };
+    CoverLayout { masthead, middle, art, title, footer, gap: m / 2, portrait: h >= w }
+}
+
+/// `text` broken into at most `max_lines` lines of `max_width`: the last ends with an ellipsis
+/// when the text does not fit. Also says whether it all fit.
+fn wrap(font: &mut Font, text: &str, max_width: i32, max_lines: usize) -> (Vec<RenderPlan>, bool) {
+    let mut lines = Vec::new();
+    let mut plan = font.plan(text, None, None);
+    while plan.width > max_width && lines.len() + 1 < max_lines {
+        let (index, usable) = font.cut_point(&plan, max_width);
+        if index == 0 || usable <= 0 {
+            break;
+        }
+        let mut rest = plan.split_off(index, usable);
+        font.trim_left(&mut rest);
+        lines.push(plan);
+        plan = rest;
+    }
+    let complete = plan.width <= max_width;
+    if !complete {
+        font.crop_right(&mut plan, max_width.max(1));
+    }
+    lines.push(plan);
+    (lines, complete)
+}
+
+/// Headline sizes, in 64ths of a point: the largest that fits is used.
+const HEADLINE_MAX: u32 = 24 * 64;
+const HEADLINE_MAX_ALONE: u32 = 30 * 64;
+const HEADLINE_MIN: u32 = 14 * 64;
+const HEADLINE_STEP: u32 = 2 * 64;
+const HEADLINE_LINES: usize = 5;
+
+/// The magazine cover of an article: the publication over a rule, the lead picture and the
+/// headline, then "Sleeping" and how far it is read, on a white page.
+pub fn render_article_cover(fb: &mut dyn Framebuffer, fonts: &mut Fonts, rect: &Rectangle, cover: &ArticleCover) {
+    let dpi = CURRENT_DEVICE.dpi;
+    let layout = cover_layout(rect, dpi);
+    fb.draw_rectangle(rect, WHITE);
+    let rule = scale_by_dpi(THICKNESS_MEDIUM, dpi).max(1.0) as i32;
+
+    // The masthead.
+    {
+        let f = font_from_style(fonts, &TITLE_STYLE, dpi);
+        let plan = f.plan(&cover.publication, Some(layout.masthead.width() as i32), None);
+        let lh = f.line_height();
+        let base = layout.masthead.max.y - rule - (layout.masthead.height() as i32 - rule - lh).max(0) / 2 - (lh - f.ascender());
+        f.render(fb, BLACK, &plan, pt!(layout.masthead.min.x, base));
+        fb.draw_rectangle(&rect![layout.masthead.min.x, layout.masthead.max.y - rule, layout.masthead.max.x, layout.masthead.max.y], BLACK);
+    }
+
+    // The picture, then the headline beside or under it; without one the headline fills the middle.
+    // Upright, the picture sits at the top and the headline right under it; sideways, the
+    // picture is centred on the left and the headline on the right.
+    let title = match cover.picture.as_ref() {
+        Some(p) if layout.portrait => {
+            let art = rect![layout.art.min.x, layout.art.min.y, layout.art.max.x, layout.art.min.y + p.height as i32];
+            draw_picture(fb, p, &art, rect);
+            rect![layout.title.min.x, (art.max.y + layout.gap).min(layout.middle.max.y), layout.title.max.x, layout.middle.max.y]
+        }
+        Some(p) => {
+            draw_picture(fb, p, &layout.art, rect);
+            layout.title
+        }
+        None => layout.middle,
+    };
+    let top_aligned = cover.picture.is_some() && layout.portrait;
+    let (start, title_w, title_h) = (if cover.picture.is_some() { HEADLINE_MAX } else { HEADLINE_MAX_ALONE }, title.width() as i32, title.height() as i32);
+    if title_w > 0 && title_h > 0 {
+        let font = &mut fonts.serif.bold;
+        let mut size = start;
+        let (lines, lh, asc) = loop {
+            font.set_size(size, dpi);
+            let lh = font.line_height().max(1);
+            let room = ((title_h / lh) as usize).clamp(1, HEADLINE_LINES);
+            let (lines, complete) = wrap(font, &cover.headline, title_w, room);
+            if complete || size <= HEADLINE_MIN {
+                break (lines, lh, font.ascender());
+            }
+            size = size.saturating_sub(HEADLINE_STEP).max(HEADLINE_MIN);
+        };
+        let top = if top_aligned { title.min.y } else { title.min.y + (title_h - lines.len() as i32 * lh).max(0) / 2 };
+        for (i, line) in lines.iter().enumerate() {
+            font.render(fb, BLACK, line, pt!(title.min.x, top + i as i32 * lh + asc));
+        }
+    }
+
+    // The footer: a progress line, then "Sleeping" and the percentage.
+    let track = scale_by_dpi(4.0, dpi).max(2.0) as i32;
+    let fy = layout.footer.min.y + layout.footer.height() as i32 / 4;
+    let (fx0, fx1) = (layout.footer.min.x, layout.footer.max.x);
+    fb.draw_rectangle(&rect![fx0, fy, fx1, fy + track], GRAY10);
+    let filled = fx0 + ((fx1 - fx0) as f32 * cover.percent as f32 / 100.0).round() as i32;
+    if filled > fx0 {
+        fb.draw_rectangle(&rect![fx0, fy, filled, fy + track], BLACK);
+    }
+    let f = font_from_style(fonts, &NORMAL_STYLE, dpi);
+    let base = (fy + track + f.line_height()).min(layout.footer.max.y);
+    let pct = f.plan(format!("{}%", cover.percent), None, None);
+    let label = f.plan("Sleeping", Some((layout.footer.width() as i32 - pct.width - f.em() as i32).max(1)), None);
+    f.render(fb, GRAY06, &label, pt!(fx0, base));
+    f.render(fb, BLACK, &pct, pt!(fx1 - pct.width, base));
 }
 
 #[cfg(test)]

@@ -137,6 +137,26 @@ impl HtmlDocument {
         })
     }
 
+    /// The first few downloaded pictures of a cached article, in reading order: `assets/...`
+    /// sources of `img` elements, formulas left out. Nothing is read or laid out.
+    pub fn cover_image_sources(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for node in self.content.root().descendants() {
+            if node.tag_name() != Some("img") {
+                continue;
+            }
+            let formula = node.attribute("class").is_some_and(|c| c.split_whitespace().any(|t| t == "inoink-math" || t == "inoink-math-display"));
+            match node.attribute("src") {
+                Some(src) if !formula && src.starts_with("assets/") && !out.iter().any(|s| s == src) => out.push(src.to_string()),
+                _ => {}
+            }
+            if out.len() == 4 {
+                break;
+            }
+        }
+        out
+    }
+
     pub fn new_from_memory(text: &str) -> HtmlDocument {
         Self::from_memory_with_resources(text, HtmlResources::Files(PathBuf::default()))
     }
