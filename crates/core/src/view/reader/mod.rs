@@ -47,7 +47,7 @@ use crate::view::inoink::article_bar::{ArticleBar, ArticleFooter, FooterStatus};
 use crate::view::inoink::navigation_footer::footer_rect;
 use crate::settings::{ButtonScheme, QueueTitles};
 use crate::settings::{guess_frontlight, FinishedAction, SouthEastCornerAction, BottomRightGestureAction, SouthStripAction, WestStripAction, EastStripAction};
-use crate::settings::{DEFAULT_FONT_FAMILY, DEFAULT_TEXT_ALIGN, DEFAULT_LINE_HEIGHT, DEFAULT_MARGIN_WIDTH};
+use crate::settings::{DEFAULT_TEXT_ALIGN, DEFAULT_LINE_HEIGHT, DEFAULT_MARGIN_WIDTH};
 use crate::settings::{HYPHEN_PENALTY, STRETCH_TOLERANCE};
 use crate::frontlight::LightLevels;
 use crate::gesture::GestureEvent;
@@ -127,6 +127,8 @@ pub struct Reader {
     /// Where text changes keep the reading position: the offset of the word that began the page
     /// when the changes started, and the page shown since (a page turn starts afresh).
     text_anchor: Option<(usize, usize)>,
+    /// A Details page: the feed its source link opens.
+    details_feed: Option<inoink::model::StreamId>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -723,7 +725,7 @@ impl Reader {
             let font_family = info.reader.as_ref().and_then(|r| r.font_family.as_ref())
                                   .unwrap_or(&settings.reader.font_family);
 
-            if font_family != DEFAULT_FONT_FAMILY {
+            if font_family != crate::font::BUILTIN_FONT_FAMILY {
                 doc.set_font_family(font_family, family_search_path(font_family, &settings.reader.font_path));
             }
 
@@ -871,6 +873,7 @@ impl Reader {
                 return_label: None,
                 live_text: None,
                 text_anchor: None,
+                details_feed: None,
             })
         })
     }
@@ -953,7 +956,20 @@ impl Reader {
             return_label: None,
             live_text: None,
             text_anchor: None,
+            details_feed: None,
         }
+    }
+
+    /// An article's Details page. Its source links to the article's feed.
+    pub fn from_details(rect: Rectangle, id: ArticleId, hub: &Hub, context: &mut Context) -> Option<Reader> {
+        let (html, feed) = {
+            let store = context.inoink.store()?;
+            let rec = store.article_record(id).ok().flatten()?;
+            (crate::view::inoink::details::details_html(store, id, &rec), rec.feed_stream())
+        };
+        let mut reader = Reader::from_html(rect, &html, None, hub, context);
+        reader.details_feed = feed;
+        Some(reader)
     }
 
     fn load_pixmap(&mut self, location: usize) {
@@ -3493,6 +3509,10 @@ impl Reader {
             EntryKind::Command("Load original page".to_string(), act(ArticleAction::LoadOriginal)),
         ];
         let mut entries = entries;
+        if self.might_rotate() {
+            // After Tags: high in the menu, never behind More.
+            entries.insert(2, crate::view::inoink::manage::rotation_menu(context, false));
+        }
         if self.has_contents() {
             // Before Details: the article's headings.
             let at = entries.len() - 2;
@@ -3817,7 +3837,11 @@ impl Reader {
             self.children.remove(index);
             return;
         }
-        let entries = crate::view::inoink::actions::link_menu_entries(&url, offer_open);
+        let mut entries = crate::view::inoink::actions::link_menu_entries(&url, offer_open);
+        // The loaded page's own menu (not a held link's) also turns the screen.
+        if !offer_open && self.web.is_some() && self.might_rotate() {
+            entries.push(crate::view::inoink::manage::rotation_menu(context, false));
+        }
         let menu = Menu::new(rect, ViewId::LinkMenu, MenuKind::Contextual, entries, context);
         rq.add(RenderData::new(menu.id(), *menu.rect(), UpdateMode::Gui));
         self.children.push(Box::new(menu) as Box<dyn View>);
@@ -4846,6 +4870,10 @@ impl View for Reader {
                             }
                             self.go_to_page(index, true, hub, rq, context);
                         }
+                    } else if link.text == crate::view::inoink::details::FEED_LINK && self.details_feed.is_some() {
+                        if let Some(feed) = self.details_feed.clone() {
+                            hub.send(Event::OpenFeed(feed)).ok();
+                        }
                     } else {
                         let mut doc = self.doc.lock().unwrap();
                         let loc = Location::LocalUri(self.current_page, link.text.clone());
@@ -5824,7 +5852,8 @@ impl View for Reader {
                             last_rect = Some(rect);
                         }
                         let mark = crate::view::inoink::highlight_mark::Mark { style: annot.style, color: annot.color, noted: !annot.note.is_empty() };
-                        crate::view::inoink::highlight_mark::draw(fb, &rects, &region_rect, mark, colour);
+                        let offset = chunk.frame.min - chunk.position;
+                        crate::view::inoink::highlight_mark::draw(fb, &rects, &region_rect, mark, colour, pixmap, offset);
                     }
                 }
 

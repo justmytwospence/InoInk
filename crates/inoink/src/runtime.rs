@@ -6,9 +6,9 @@
 //! event, a user action or a committed local change, so the device is never kept awake.
 //!
 //! The worker knows whether the network is up ([`Lifecycle::NetworkUp`] and
-//! [`Lifecycle::NetworkDown`]). A sync that comes due without it either waits for it
-//! ([`WifiPolicy::Wait`]) or asks the app to turn the Wi-Fi on ([`Update::Wifi`]) and hands it
-//! back when the sync ends ([`WifiPolicy::TurnOn`]). After [`MAX_FAILURES`] failed syncs in a row
+//! [`Lifecycle::NetworkDown`]). A sync the user asks for without it asks the app to turn the
+//! Wi-Fi on ([`Update::Wifi`]) and hands it back when the sync ends. One that comes due on its own
+//! either waits for the network ([`WifiPolicy::Wait`]) or does the same ([`WifiPolicy::TurnOn`]). After [`MAX_FAILURES`] failed syncs in a row
 //! the worker stops starting syncs on its own until the device wakes or the user asks for one.
 
 use crate::api::Priority;
@@ -38,7 +38,8 @@ pub const LOCAL_CONNECT_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// starts.
 pub const MAX_FAILURES: u32 = 3;
 
-/// What a sync does when it comes due while the Wi-Fi is off.
+/// What a sync that comes due on its own does while the Wi-Fi is off. A sync the user asks for
+/// always turns the Wi-Fi on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum WifiPolicy {
@@ -150,11 +151,9 @@ pub enum Update {
     AccountsChanged(u64, String),
     /// A message for the user (an account check).
     Notice(String),
-    /// `true`: turn the Wi-Fi on for a sync ([`WifiPolicy::TurnOn`]). `false`: that sync is over;
-    /// turn the Wi-Fi off again if InoInk turned it on.
+    /// `true`: turn the Wi-Fi on for a sync. `false`: that sync is over; turn the Wi-Fi off
+    /// again if InoInk turned it on.
     Wifi(bool),
-    /// A sync the user tapped waits for the Wi-Fi ([`WifiPolicy::Wait`]).
-    WaitingForWifi,
 }
 
 pub struct Handle {
@@ -305,7 +304,8 @@ impl Worker {
         }
     }
 
-    /// A sync came due: run it, or wait for the network (asking for the Wi-Fi if allowed).
+    /// A sync came due: run it, or wait for the network. The Wi-Fi is asked for when the user
+    /// tapped sync, when it is already being asked for, or when the policy allows it.
     fn due(&mut self, reason: Reason) {
         self.pending = None;
         let tapped = std::mem::take(&mut self.tapped);
@@ -317,16 +317,14 @@ impl Worker {
             self.run(reason);
             return;
         }
-        match self.opts.wifi {
-            WifiPolicy::Wait => {
+        let connect = tapped || self.holding || self.opts.wifi == WifiPolicy::TurnOn;
+        match connect {
+            false => {
                 self.waiting = Some(self.waiting.map_or(reason, |w| stronger(w, reason)));
                 self.first_change = None;
-                if tapped {
-                    self.send(Update::WaitingForWifi);
-                }
                 self.send(Update::Status(SyncStatus::Offline));
             }
-            WifiPolicy::TurnOn => {
+            true => {
                 let now = Instant::now();
                 if reason == Reason::Local && !self.holding {
                     // Changes made offline go with the next connection; they turn the Wi-Fi on

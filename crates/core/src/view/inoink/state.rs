@@ -31,22 +31,22 @@ pub enum Undo {
     Bulk(i64),
 }
 
-/// Inoreader's two sections. Each opens on its default view and narrows through its picker.
+/// The three tabs: every unread article, the sources they come from, and what was saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tab {
-    /// Feeds: the Newsfeed, narrowed to a folder, a feed or a monitoring feed.
-    #[serde(alias = "Newsfeed", alias = "Categories")]
-    Feeds,
+    /// The Newsfeed: every article.
+    Newsfeed,
+    /// Folders and feeds, each opening its own list.
+    Browse,
     /// Saved: Read later, or the Archive, Web pages, Annotations or a tag.
-    #[serde(alias = "ReadLater", alias = "Archive")]
     Saved,
 }
 
 impl Tab {
-    /// The section's default view.
+    /// The section's default view. Browse has none: it opens on its directory.
     pub fn root(self) -> Collection {
         match self {
-            Tab::Feeds => Collection::All,
+            Tab::Newsfeed | Tab::Browse => Collection::All,
             Tab::Saved => Collection::Starred,
         }
     }
@@ -54,10 +54,21 @@ impl Tab {
     /// The section a view belongs to.
     pub fn for_collection(c: &Collection) -> Tab {
         match c {
-            Collection::All | Collection::Unread | Collection::Feed(_) | Collection::Folder(_) | Collection::Monitoring(_) => Tab::Feeds,
+            Collection::All | Collection::Unread => Tab::Newsfeed,
+            Collection::Feed(_) | Collection::Folder(_) | Collection::Monitoring(_) => Tab::Browse,
             Collection::Starred | Collection::Archived | Collection::SavedPages | Collection::Annotated | Collection::Tag(_) => Tab::Saved,
         }
     }
+}
+
+/// What the Browse tab lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Directory {
+    /// Folders, then monitoring feeds.
+    #[default]
+    Folders,
+    /// Every subscription.
+    Feeds,
 }
 
 /// How an article that had to be downloaded first is shown once it arrives.
@@ -117,6 +128,8 @@ pub struct InoInk {
     pub collection: Collection,
     /// The section's picker is showing instead of the articles.
     pub show_categories: bool,
+    /// What Browse's directory lists.
+    pub directory: Directory,
     /// The list the open article came from, for "next article".
     pub queue: Option<ReadingQueue>,
     /// The last successful Archive or bulk action, until superseded or undone.
@@ -205,9 +218,10 @@ impl InoInk {
             status: SyncStatus::Idle { last_sync: None },
             last_sync: None,
             cache,
-            tab: Tab::Feeds,
+            tab: Tab::Newsfeed,
             collection: Collection::All,
             show_categories: false,
+            directory: Directory::Folders,
             queue: None,
             last_undo: None,
             refills: 0,
@@ -363,61 +377,106 @@ impl InoInk {
         if let Ok(Some(v)) = store.get_meta("ui_picker") {
             self.show_categories = v == "1";
         }
+        if let Ok(Some(d)) = store.get_meta("ui_directory") {
+            if let Ok(d) = serde_json::from_str::<Directory>(&d) {
+                self.directory = d;
+            }
+        }
         self.normalize_view();
     }
 
-    /// A stored view that does not belong to the stored section falls back to the section's default.
+    /// A list belongs to its own tab; Browse without a list shows its directory, and only
+    /// Saved has a picker over a list.
     fn normalize_view(&mut self) {
-        if Tab::for_collection(&self.collection) != self.tab {
-            self.collection = self.tab.root();
+        if self.collection != Collection::All {
+            self.tab = Tab::for_collection(&self.collection);
+        } else if self.tab == Tab::Saved {
+            self.collection = Collection::Starred;
             self.show_categories = false;
+        }
+        match self.tab {
+            Tab::Newsfeed => self.show_categories = false,
+            Tab::Browse if self.collection == Collection::All => self.show_categories = true,
+            _ => {}
         }
     }
 
     fn persist_view(&mut self) {
-        let (tab, collection, show) = (self.tab, self.collection.clone(), self.show_categories);
+        let (tab, collection, show, dir) = (self.tab, self.collection.clone(), self.show_categories, self.directory);
         if let Some(store) = self.store.as_mut() {
             let _ = store.set_meta("ui_tab", &serde_json::to_string(&tab).unwrap_or_default());
             let _ = store.set_meta("ui_collection", &serde_json::to_string(&collection).unwrap_or_default());
             let _ = store.set_meta("ui_picker", if show { "1" } else { "0" });
+            let _ = store.set_meta("ui_directory", &serde_json::to_string(&dir).unwrap_or_default());
         }
     }
 
-    /// Switches section, to its default view.
+    /// Switches section: to its default view, or Browse's directory.
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.collection = tab.root();
-        self.show_categories = false;
+        self.show_categories = tab == Tab::Browse;
         self.persist_view();
     }
 
-    /// Opens or closes the section's picker.
+    /// Opens or closes Saved's picker. The other tabs have none to toggle.
     pub fn toggle_picker(&mut self) {
-        self.show_categories = !self.show_categories;
-        self.persist_view();
+        if self.tab == Tab::Saved {
+            self.show_categories = !self.show_categories;
+            self.persist_view();
+        }
     }
 
     /// Opens one view chosen in a picker (or a folder's feed menu).
     pub fn open_collection(&mut self, c: Collection) {
         self.tab = Tab::for_collection(&c);
+        match c {
+            Collection::Feed(_) => self.directory = Directory::Feeds,
+            Collection::Folder(_) | Collection::Monitoring(_) => self.directory = Directory::Folders,
+            _ => {}
+        }
         self.collection = c;
         self.show_categories = false;
         self.persist_view();
     }
 
-    /// Goes back from a narrowed view to the section's picker.
+    /// Goes back from a narrowed view to the section's picker (Browse: its directory).
     pub fn show_category_list(&mut self) {
         self.show_categories = true;
         self.persist_view();
     }
 
-    /// The order of the folders in the Feeds tab.
+    /// Shows Browse listing folders or feeds.
+    pub fn set_directory(&mut self, d: Directory) {
+        self.tab = Tab::Browse;
+        self.directory = d;
+        self.collection = Collection::All;
+        self.show_categories = true;
+        self.persist_view();
+    }
+
+    fn sort_key(&self) -> &'static str {
+        match self.directory {
+            Directory::Folders => "ui_category_sort",
+            Directory::Feeds => "ui_feed_sort",
+        }
+    }
+
+    /// The order of Browse's directory. Feeds have no Inoreader order: they default to A-Z.
     pub fn category_sort(&self) -> CategorySort {
-        self.store
-            .as_ref()
-            .and_then(|s| s.get_meta("ui_category_sort").ok().flatten())
-            .and_then(|v| serde_json::from_str::<CategorySort>(&v).ok())
-            .unwrap_or_default()
+        let stored = self.store.as_ref().and_then(|s| s.get_meta(self.sort_key()).ok().flatten()).and_then(|v| serde_json::from_str::<CategorySort>(&v).ok());
+        match (self.directory, stored) {
+            (Directory::Feeds, None | Some(CategorySort::Inoreader)) => CategorySort::Name,
+            (_, s) => s.unwrap_or_default(),
+        }
+    }
+
+    /// The orders Browse's current directory offers.
+    pub fn category_sorts(&self) -> &'static [CategorySort] {
+        match self.directory {
+            Directory::Folders => &CategorySort::ALL,
+            Directory::Feeds => &[CategorySort::Name, CategorySort::MostUnread],
+        }
     }
 
     /// Whether the end-of-article popup last archived a saved article (so it preselects Archive).
@@ -436,8 +495,9 @@ impl InoInk {
     }
 
     pub fn set_category_sort(&mut self, s: CategorySort) {
+        let key = self.sort_key();
         if let Some(store) = self.store.as_mut() {
-            let _ = store.set_meta("ui_category_sort", &serde_json::to_string(&s).unwrap_or_default());
+            let _ = store.set_meta(key, &serde_json::to_string(&s).unwrap_or_default());
         }
     }
 
@@ -639,17 +699,15 @@ mod tests {
     use super::ago_text;
 
     #[test]
-    fn older_stored_tabs_still_parse() {
+    fn tabs_own_their_lists() {
         use super::Tab;
-        use inoink::model::Collection;
-        for n in ["Categories", "Newsfeed", "Feeds"] {
-            assert_eq!(serde_json::from_str::<Tab>(&format!("\"{n}\"")).unwrap(), Tab::Feeds, "{n}");
-        }
-        for n in ["ReadLater", "Archive", "Saved"] {
-            assert_eq!(serde_json::from_str::<Tab>(&format!("\"{n}\"")).unwrap(), Tab::Saved, "{n}");
-        }
-        assert_eq!(Tab::Feeds.root(), Collection::All);
+        use inoink::model::{Collection, StreamId};
+        assert_eq!(Tab::Newsfeed.root(), Collection::All);
         assert_eq!(Tab::Saved.root(), Collection::Starred);
+        assert_eq!(Tab::for_collection(&Collection::All), Tab::Newsfeed);
+        assert_eq!(Tab::for_collection(&Collection::Folder("x".into())), Tab::Browse);
+        assert_eq!(Tab::for_collection(&Collection::Feed(StreamId::new("feed/x"))), Tab::Browse);
+        assert_eq!(Tab::for_collection(&Collection::Tag("x".into())), Tab::Saved);
     }
 
     #[test]

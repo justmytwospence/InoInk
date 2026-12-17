@@ -380,24 +380,67 @@ fn browse_and_open_online_run_on_the_worker_and_report_back() {
 }
 
 #[test]
-fn wait_holds_syncs_until_the_network_is_up_and_never_asks_for_wifi() {
+fn wait_holds_automatic_syncs_until_the_network_is_up() {
     let e = env_with(1, 3, offline(WifiPolicy::Wait));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(e.requests(), 0, "the launch sync waits for the network");
     let mut ui = e.ui_store();
     ui.apply_intent(ArticleId(1), &Membership::Read, true).unwrap();
     e.h().changed();
-    e.h().submit(Command::SyncNow);
-    let us = e.until(Duration::from_secs(3), |u| matches!(u, Update::WaitingForWifi));
-    assert!(us.iter().any(|u| matches!(u, Update::WaitingForWifi)), "a tapped sync says it waits: {us:?}");
+    e.h().submit(Command::Refill);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(wifi_requests(&e.drain()).is_empty(), "launch, local changes and refills never ask for the Wi-Fi");
     assert_eq!(e.requests(), 0);
     e.h().set_lifecycle(Lifecycle::NetworkUp);
     let cycles = e.wait_cycles(2, Duration::from_secs(3));
     assert_eq!(cycles.len(), 1, "everything that waited goes in one pass");
     assert!(cycles[0].error.is_none());
-    assert!(!cycles[0].skipped_interval, "the waiting sync the user asked for refreshes");
     assert!(e.fake.a(1).read);
     assert!(wifi_requests(&e.drain()).is_empty());
+}
+
+#[test]
+fn a_tapped_sync_turns_the_wifi_on_even_with_wait() {
+    let e = env_with(1, 3, Options { connect_timeout: Duration::from_secs(30), ..offline(WifiPolicy::Wait) });
+    std::thread::sleep(Duration::from_millis(200));
+    e.h().submit(Command::SyncNow);
+    let us = e.until(Duration::from_secs(2), |u| matches!(u, Update::Wifi(true)));
+    assert_eq!(wifi_requests(&us), vec![true]);
+    let connecting = |u: &Update| *u == Update::Status(SyncStatus::Connecting);
+    assert!(us.iter().any(connecting) || e.until(Duration::from_millis(200), connecting).iter().any(connecting));
+    // Tapping again while it connects asks nothing more.
+    e.h().submit(Command::SyncNow);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(wifi_requests(&e.drain()).is_empty(), "one request per connection");
+    e.h().set_lifecycle(Lifecycle::NetworkUp);
+    let us = e.until(Duration::from_secs(3), |u| matches!(u, Update::Wifi(false)));
+    let cycles = us.iter().filter(|u| matches!(u, Update::Cycle(c) if c.error.is_none())).count();
+    assert_eq!(cycles, 1, "one pass, then handed back: {us:?}");
+    assert_eq!(wifi_requests(&us), vec![false]);
+    e.h().set_lifecycle(Lifecycle::NetworkDown);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(wifi_requests(&e.drain()).is_empty(), "Wait asks nothing on its own afterwards");
+}
+
+#[test]
+fn a_tapped_sync_with_wait_gives_up_and_respects_the_user() {
+    let e = env_with(1, 3, Options { connect_timeout: Duration::from_millis(400), ..offline(WifiPolicy::Wait) });
+    std::thread::sleep(Duration::from_millis(200));
+    e.h().submit(Command::SyncNow);
+    let us = e.until(Duration::from_secs(3), |u| matches!(u, Update::Wifi(false)));
+    assert_eq!(wifi_requests(&us), vec![true, false], "asked, then handed back at the deadline");
+    assert_eq!(e.requests(), 0);
+    // Switched off by the user while connecting: no second request until the next tap.
+    let e = env_with(1, 3, Options { connect_timeout: Duration::from_secs(30), ..offline(WifiPolicy::Wait) });
+    std::thread::sleep(Duration::from_millis(200));
+    e.h().submit(Command::SyncNow);
+    e.until(Duration::from_secs(2), |u| matches!(u, Update::Wifi(true)));
+    e.h().set_lifecycle(Lifecycle::NetworkDown);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(wifi_requests(&e.drain()).is_empty());
+    e.h().submit(Command::SyncNow);
+    let us = e.until(Duration::from_secs(2), |u| matches!(u, Update::Wifi(true)));
+    assert_eq!(wifi_requests(&us), vec![true], "a new tap asks again");
 }
 
 #[test]

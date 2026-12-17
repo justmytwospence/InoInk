@@ -302,6 +302,8 @@ pub enum Event {
     /// Switch the open article to its other document (article or comments).
     ShowDocument(ArticleId, crate::view::inoink::actions::DocKind),
     OpenDetails(ArticleId),
+    /// Leave the reader for the Browse list of this feed (from Details).
+    OpenFeed(::inoink::model::StreamId),
     /// Replace the open article with the next one of the list.
     OpenNext(ArticleId),
     /// Open a linked page in a reading view.
@@ -554,6 +556,8 @@ pub enum TextKind {
 #[derive(Debug, Clone)]
 pub enum EntryKind {
     Message(String, Option<String>),
+    /// The title of the choices under it: set apart, and inert.
+    Header(String),
     Command(String, EntryId),
     CheckBox(String, EntryId, bool),
     RadioButton(String, EntryId, bool),
@@ -651,6 +655,7 @@ impl EntryKind {
     pub fn text(&self) -> &str {
         match *self {
             EntryKind::Message(ref s, ..) |
+            EntryKind::Header(ref s) |
             EntryKind::Command(ref s, ..) |
             EntryKind::CheckBox(ref s, ..) |
             EntryKind::RadioButton(ref s, ..) |

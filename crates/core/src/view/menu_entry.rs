@@ -6,7 +6,7 @@ use super::{View, Event, Hub, Bus, Id, ID_FEEDER, RenderQueue, RenderData, Entry
 use super::icon::ICONS_PIXMAPS;
 use crate::input::{DeviceEvent, FingerStatus};
 use crate::gesture::GestureEvent;
-use crate::font::{Fonts, font_from_style, NORMAL_STYLE, SPECIAL_STYLE};
+use crate::font::{Fonts, font_from_style, NORMAL_STYLE, SPECIAL_STYLE, TITLE_STYLE};
 use crate::color::{TEXT_NORMAL, TEXT_INVERTED_HARD};
 use crate::context::Context;
 
@@ -35,6 +35,10 @@ impl MenuEntry {
         }
     }
 
+    pub fn kind(&self) -> &EntryKind {
+        &self.kind
+    }
+
     pub fn update(&mut self, value: bool, rq: &mut RenderQueue) {
         if let Some(v) = self.kind.get() {
             if v != value {
@@ -55,6 +59,15 @@ impl MenuEntry {
 
 impl View for MenuEntry {
     fn handle_event(&mut self, evt: &Event, _hub: &Hub, bus: &mut Bus, rq: &mut RenderQueue, _context: &mut Context) -> bool {
+        if let EntryKind::Header(_) = self.kind {
+            // A header only names what follows: touching it does nothing, and the menu stays.
+            return match *evt {
+                Event::Device(DeviceEvent::Finger { position, .. }) => self.rect.includes(position),
+                Event::Gesture(GestureEvent::Tap(center)) |
+                Event::Gesture(GestureEvent::HoldFingerShort(center, ..)) => self.rect.includes(center),
+                _ => false,
+            };
+        }
         match *evt {
             Event::Device(DeviceEvent::Finger { status, position, .. }) => {
                 match status {
@@ -123,8 +136,11 @@ impl View for MenuEntry {
 
     fn render(&self, fb: &mut dyn Framebuffer, _rect: Rectangle, fonts: &mut Fonts) {
         let dpi = CURRENT_DEVICE.dpi;
+        let header = matches!(self.kind, EntryKind::Header(_));
         let style = if matches!(self.kind, EntryKind::More(..)) {
             SPECIAL_STYLE
+        } else if header {
+            TITLE_STYLE
         } else {
             NORMAL_STYLE
         };

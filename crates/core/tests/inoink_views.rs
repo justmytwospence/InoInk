@@ -174,7 +174,7 @@ fn sandbox_actions_persist_locally_and_sync_stays_offline() {
 #[test]
 fn opens_on_the_newsfeed_with_unread_only() {
     let mut e = env();
-    assert_eq!(e.context.inoink.tab, Tab::Feeds);
+    assert_eq!(e.context.inoink.tab, Tab::Newsfeed);
     let mut rq = RenderQueue::new();
     let home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
     assert_eq!(rows(&home), vec![4, 3, 2, 1], "every article is unread; newest first");
@@ -187,9 +187,16 @@ fn tab_and_category_are_remembered() {
     e.context.inoink.open_collection(Collection::Folder("X".into()));
     drop(e.context.inoink.store.take());
     let s = Store::open(&e.context.inoink.data_dir.join("inoink.db"), "local").unwrap();
-    assert!(s.get_meta("ui_tab").unwrap().unwrap().contains("Feeds"));
+    assert!(s.get_meta("ui_tab").unwrap().unwrap().contains("Browse"));
     assert!(s.get_meta("ui_collection").unwrap().unwrap().contains("Folder"));
     assert_eq!(s.get_meta("ui_picker").unwrap().as_deref(), Some("0"));
+    drop(s);
+    // Reopened: the folder's list in Browse, whose Back leads to the folders.
+    let mut e2 = InoInk::open(&e.context.settings.inoink, e.tx.clone(), false).unwrap();
+    assert_eq!((e2.tab, e2.collection.clone(), e2.show_categories), (Tab::Browse, Collection::Folder("X".into()), false));
+    e2.set_directory(plato_core::view::inoink::state::Directory::Feeds);
+    let e3 = InoInk::open(&e.context.settings.inoink, e.tx.clone(), false).unwrap();
+    assert_eq!((e3.tab, e3.show_categories, e3.directory), (Tab::Browse, true, plato_core::view::inoink::state::Directory::Feeds));
 }
 
 #[test]
@@ -210,6 +217,27 @@ fn read_later_shows_starred_newest_first() {
     let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Saved))));
     assert_eq!(rows(&home), vec![2, 1]);
+}
+
+#[test]
+fn one_page_of_read_later_draws_one_solid_segment_below_the_chips() {
+    use plato_core::view::inoink::page_progress::PageProgress;
+    let mut e = env();
+    e.context.inoink.set_tab(Tab::Saved);
+    let home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut RenderQueue::new(), &mut e.context);
+    assert_eq!(home.page_status(), (1, 1, false));
+    assert!(chip_labels(&home).is_some());
+    let band = home.child(locate::<PageProgress>(&home).expect("page indicator"));
+    let rect = *band.rect();
+    let mut fb = Pixmap::new(rect.max.x as u32, rect.max.y as u32, 1);
+    band.render(&mut fb, rect, &mut e.context.fonts);
+    let dpi = f32::from(plato_core::device::CURRENT_DEVICE.dpi);
+    let inset = (38.0 * dpi / 300.0).round() as i32;
+    let y = rect.max.y - (16.0 * dpi / 300.0).round() as i32;
+    for x in rect.min.x..rect.max.x {
+        let inside = (rect.min.x + inset..rect.max.x - inset).contains(&x);
+        assert_eq!(fb.get_pixel(x as u32, y as u32).gray(), if inside { 0 } else { 255 }, "x={x}");
+    }
 }
 
 #[test]
@@ -259,13 +287,13 @@ fn categories_list_folders_in_inoreader_order() {
         st.replace_tags(&[tag("Alpha", "00000001"), tag("Beta", "00000002")]).unwrap();
         st.set_stream_order(STATE_ROOT, "0000000200000001").unwrap();
     }
-    e.context.inoink.toggle_picker();
+    e.context.inoink.set_tab(Tab::Browse);
     let mut rq = RenderQueue::new();
     let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
     let labels = home.category_labels();
-    assert_eq!(&labels[..4], &["Newsfeed", "Folders", "Beta", "Alpha"]);
+    assert_eq!(&labels[..2], &["Beta", "Alpha"]);
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::CategorySort(CategorySort::Name))));
-    assert_eq!(&home.category_labels()[..4], &["Newsfeed", "Folders", "Alpha", "Beta"]);
+    assert_eq!(&home.category_labels()[..2], &["Alpha", "Beta"]);
     assert_eq!(e.context.inoink.category_sort(), CategorySort::Name, "the choice is remembered");
 }
 
@@ -694,7 +722,7 @@ fn grouped_list_pages_are_counted_exactly() {
 #[test]
 fn categories_show_their_page_count() {
     let mut e = env();
-    e.context.inoink.toggle_picker();
+    e.context.inoink.set_tab(Tab::Browse);
     let mut rq = RenderQueue::new();
     let home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
     assert_eq!(home.page_status(), (1, 1, false));
@@ -797,6 +825,59 @@ fn no_prefetch_without_a_sync_worker() {
 
 fn has_dialog(home: &InoInkHome) -> bool {
     locate_by_id(home, ViewId::ConfirmDialog).is_some()
+}
+
+#[test]
+fn mark_all_read_updates_the_page_count_at_once() {
+    let mut e = env();
+    for id in 100u64..170 {
+        e.context.inoink.store_mut().unwrap().upsert_article(&rec(id, id as i64 * 1_000_000, false), 0).unwrap();
+    }
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let (_, pages, _) = home.page_status();
+    assert!(pages >= 4, "{pages}");
+    send(&mut home, &mut e, Event::Page(CycleDir::Next));
+    send(&mut home, &mut e, Event::Page(CycleDir::Next));
+    assert_eq!(home.page_status().0, 3);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::MarkRead(ListSpan::All))));
+    let mut rq = RenderQueue::new();
+    home.handle_event(&Event::Select(EntryId::InoInk(InoInkEntry::ConfirmMarkRead(ListSpan::All))), &e.tx, &mut VecDeque::new(), &mut rq, &mut e.context);
+    // At once, before any word from the worker: the two saved articles on one page.
+    assert_eq!(rows(&home), vec![2, 1]);
+    assert_eq!((home.page_status().0, home.page_status().1), (1, 1));
+    let footer = *home.children()[6].rect();
+    assert!(rq.values().flatten().any(|(_, r)| *r == footer), "the footer, with its page number, is redrawn");
+    // A sync that brings nothing new leaves it as it is.
+    send(&mut home, &mut e, Event::Sync(inoink::runtime::Update::ArticlesChanged));
+    assert_eq!((home.page_status().0, home.page_status().1), (1, 1));
+    assert_eq!(rows(&home), vec![2, 1]);
+    // A refill that brings articles counts them.
+    for id in 200u64..270 {
+        e.context.inoink.store_mut().unwrap().upsert_article(&rec(id, id as i64 * 1_000_000, false), 0).unwrap();
+    }
+    send(&mut home, &mut e, Event::Sync(inoink::runtime::Update::ArticlesChanged));
+    assert_eq!(home.page_status().0, 1);
+    assert!(home.page_status().1 >= 3, "{:?}", home.page_status());
+}
+
+#[test]
+fn marking_part_of_the_list_read_keeps_the_page() {
+    let mut e = env();
+    for id in 100u64..140 {
+        e.context.inoink.store_mut().unwrap().upsert_article(&rec(id, id as i64 * 1_000_000, false), 0).unwrap();
+    }
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    send(&mut home, &mut e, Event::Page(CycleDir::Next));
+    let first = rows(&home)[0];
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::ConfirmMarkRead(ListSpan::From(ArticleId(first))))));
+    assert_eq!(home.page_status().0, 2, "a partial mark keeps the page (the saved articles are on it)");
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    assert!(rows(&home).len() > 2);
+    let last_shown = *rows(&home).last().unwrap();
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::ConfirmMarkRead(ListSpan::UpTo(ArticleId(last_shown))))));
+    assert_eq!(home.page_status().0, 1);
 }
 
 #[test]
@@ -931,6 +1012,50 @@ fn comments_button_shows_count_and_article_return() {
 }
 
 #[test]
+fn the_reader_title_runs_up_to_the_first_button() {
+    use plato_core::font::{font_from_style, TITLE_STYLE};
+    use plato_core::view::label::Label;
+    let mut e = env();
+    let dpi = plato_core::device::CURRENT_DEVICE.dpi;
+    let em = font_from_style(&mut e.context.fonts, &TITLE_STYLE, dpi).em() as i32;
+    let bar_rect = Rectangle::new(Point::new(0, 0), Point::new(1264, 121));
+    for switch in [None, Some((DocKind::Article, Some(42)))] {
+        let probe = ArticleBar::new(bar_rect, ArticleId(42), String::new(), false, switch, &mut e.context);
+        let r = *probe.children().iter().filter_map(|c| c.downcast_ref::<Label>()).min_by_key(|l| l.rect().min.x).unwrap().rect();
+        let width = r.width() as i32;
+        // The longest title that fits with a quarter em to spare: it used to lose its end.
+        let mut fits = String::new();
+        for c in "Typography of a reading bar ".chars().cycle() {
+            let mut t = fits.clone();
+            t.push(c);
+            if font_from_style(&mut e.context.fonts, &TITLE_STYLE, dpi).plan(&t, None, None).width > width - em / 4 {
+                break;
+            }
+            fits = t;
+        }
+        assert!(font_from_style(&mut e.context.fonts, &TITLE_STYLE, dpi).plan(&fits, None, None).width > width - em, "{switch:?}: the probe needs the last em");
+        for (title, whole) in [(fits.clone(), true), (fits.repeat(3), false)] {
+            let bar = ArticleBar::new(bar_rect, ArticleId(42), title, false, switch, &mut e.context);
+            let label = bar.children().iter().filter_map(|c| c.downcast_ref::<Label>()).min_by_key(|l| l.rect().min.x).unwrap();
+            let mut fb = Pixmap::new(1264, 121, 1);
+            label.render(&mut fb, r, &mut e.context.fonts);
+            let inked = |x: i32| (r.min.y..r.max.y).any(|y| fb.get_pixel(x as u32, y as u32).gray() < 128);
+            let last = (r.min.x..r.max.x).rev().find(|&x| inked(x)).expect("ink");
+            assert!(last < r.max.x - em / 4 + 1, "{switch:?}: clear of the buttons");
+            // A longer title is cut at a word, with an ellipsis, still clear of the buttons.
+            if whole {
+                let mut expected = Pixmap::new(1264, 121, 1);
+                let font = font_from_style(&mut e.context.fonts, &TITLE_STYLE, dpi);
+                let baseline = r.max.y - (r.height() as i32 - font.x_heights.1 as i32) / 2;
+                let plan = font.plan(&fits, None, None);
+                font.render(&mut expected, plato_core::color::BLACK, &plan, Point::new(r.min.x, baseline));
+                assert!(fb.data == expected.data, "{switch:?}: the whole title shows in bold");
+            }
+        }
+    }
+}
+
+#[test]
 fn article_bar_layout_and_actions_with_or_without_comments() {
     use plato_core::view::{icon::Icon, label::Label};
 
@@ -1016,6 +1141,22 @@ fn headline_tap_opens_ribbon_tap_saves_hold_shows_the_menu() {
     assert!(matches!(bus.front(), Some(Event::OpenArticle(i)) if *i == id));
     let bus = run(Gest::HoldFingerShort(Point::new(400, 80), 0));
     assert!(matches!(bus.front(), Some(Event::ToggleBookMenu(..))));
+    // The save zone is 108 px wide at 300 dpi, along the whole row; a hold there still opens the menu.
+    let zone = (108.0 * f32::from(plato_core::device::CURRENT_DEVICE.dpi) / 300.0).round() as i32;
+    for y in [2, 80, 160] {
+        let bus = run(Gest::Tap(Point::new(rect.max.x - zone, y)));
+        assert!(matches!(bus.front(), Some(Event::ArticleAction(_, ArticleAction::ToggleStar))), "edge of the zone at {y}");
+    }
+    let bus = run(Gest::Tap(Point::new(rect.max.x - zone - 1, 80)));
+    assert!(matches!(bus.front(), Some(Event::OpenArticle(_))), "just left of it opens");
+    let bus = run(Gest::HoldFingerShort(Point::new(rect.max.x - 5, 80), 0));
+    assert!(matches!(bus.front(), Some(Event::ToggleBookMenu(..))));
+    // In selection mode the whole row ticks.
+    let item = e.context.inoink.store().unwrap().query_articles(&ArticleQuery { collection: Some(Collection::All), limit: 1, ..Default::default() }).unwrap().items[0].clone();
+    let mut select = ArticleRow::new(rect, item, 0, RowMode::Select, false, plato_core::view::inoink::row::RowLook::default());
+    let mut bus = VecDeque::new();
+    select.handle_event(&Event::Gesture(Gest::Tap(Point::new(rect.max.x - 5, 80))), &e.tx, &mut bus, &mut RenderQueue::new(), &mut e.context);
+    assert!(matches!(bus.front(), Some(Event::Select(EntryId::InoInk(InoInkEntry::ToggleSelected(_))))));
 }
 
 #[test]
@@ -1517,7 +1658,7 @@ fn the_last_article_has_no_next_button() {
     assert!(end_popup(&reader).continue_rect().is_none());
 }
 
-/// The radio buttons of Main menu > Settings > Sync without Wi-Fi: (label, selected).
+/// The radio buttons of Main menu > Settings > Automatic sync Wi-Fi: (label, selected).
 fn wifi_policy_radios(e: &Env) -> Vec<(String, bool)> {
     let menu = plato_core::view::inoink::manage::main_menu_entries(&e.context);
     let settings = menu.into_iter().find_map(|k| match k {
@@ -1525,9 +1666,9 @@ fn wifi_policy_radios(e: &Env) -> Vec<(String, bool)> {
         _ => None,
     }).expect("Settings");
     let wifi = settings.into_iter().find_map(|k| match k {
-        EntryKind::SubMenu(l, v) if l == "Sync without Wi-Fi" => Some(v),
+        EntryKind::SubMenu(l, v) if l == "Automatic sync Wi-Fi" => Some(v),
         _ => None,
-    }).expect("Sync without Wi-Fi");
+    }).expect("Automatic sync Wi-Fi");
     wifi.into_iter().filter_map(|k| match k {
         EntryKind::RadioButton(l, _, on) => Some((l, on)),
         _ => None,
@@ -1573,7 +1714,7 @@ fn set_tags(e: &mut Env, tags: &[(&str, &str)]) {
 #[test]
 fn tabs_mirror_inoreader() {
     use plato_core::view::inoink::tab_bar::TABS;
-    assert_eq!(TABS, [Tab::Feeds, Tab::Saved]);
+    assert_eq!(TABS, [Tab::Newsfeed, Tab::Browse, Tab::Saved]);
 }
 
 #[test]
@@ -1588,15 +1729,122 @@ fn saved_picker_lists_read_later_archive_and_tags() {
 }
 
 #[test]
-fn feeds_picker_lists_newsfeed_folders_then_monitoring_feeds() {
+fn browse_lists_folders_then_monitoring_feeds() {
     let mut e = env();
     set_tags(&mut e, &[("Tech", "folder"), ("rust", "active_search")]);
-    e.context.inoink.toggle_picker();
+    e.context.inoink.set_tab(Tab::Browse);
     let mut rq = RenderQueue::new();
     let home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
-    let labels = home.category_labels();
-    assert_eq!(&labels[..2], &["Newsfeed", "Folders"]);
-    assert_eq!(&labels[labels.len() - 2..], &["Monitoring feeds".to_string(), "rust".to_string()]);
+    assert_eq!(home.category_labels(), vec!["Tech", "Monitoring feeds", "rust"]);
+    assert_eq!(chip_labels(&home), Some(vec!["Folders".to_string(), "Feeds".to_string()]));
+}
+
+fn subscribe(e: &mut Env, feeds: &[(&str, &str, &[&str])]) {
+    let subs: Vec<inoink::store::Subscription> = feeds
+        .iter()
+        .map(|(id, title, folders)| inoink::store::Subscription {
+            id: id.to_string(),
+            title: title.to_string(),
+            url: String::new(),
+            html_url: String::new(),
+            sort_id: String::new(),
+            first_item_usec: 0,
+            folders: folders.iter().map(|f| f.to_string()).collect(),
+        })
+        .collect();
+    e.context.inoink.store_mut().unwrap().replace_subscriptions(&subs).unwrap();
+}
+
+#[test]
+fn feeds_directory_lists_sorts_and_filters_every_subscription() {
+    use plato_core::view::inoink::state::Directory;
+    let mut e = env();
+    // x has the four fixture articles; b and c none; c is in two folders and listed once.
+    subscribe(&mut e, &[("feed/https://x.example/rss", "Xylophone", &[]), ("feed/b", "beta", &["Tech"]), ("feed/c", "Alpha", &["Tech", "News"])]);
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Browse))));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Directory(Directory::Feeds))));
+    assert_eq!(home.category_labels(), vec!["Alpha", "beta", "Xylophone"], "A-Z by default");
+    assert_eq!(chip_labels(&home), Some(vec!["Folders".to_string(), "Feeds".to_string()]));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::CategorySort(CategorySort::MostUnread))));
+    assert_eq!(home.category_labels(), vec!["Xylophone", "Alpha", "beta"], "ties stay A-Z");
+    // Each directory keeps its own order.
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Directory(Directory::Folders))));
+    assert_eq!(e.context.inoink.category_sort(), CategorySort::Inoreader);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Directory(Directory::Feeds))));
+    assert_eq!(e.context.inoink.category_sort(), CategorySort::MostUnread);
+    // Search narrows the feeds by name; Back clears it before leaving.
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert!(locate_by_id(&home, ViewId::PromptDialog).is_some());
+    send(&mut home, &mut e, Event::Submit(ViewId::PromptInput, "  ALP ".into()));
+    assert_eq!(home.category_labels(), vec!["Alpha"]);
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert_eq!(home.category_labels().len(), 3, "Back clears the search");
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    send(&mut home, &mut e, Event::Submit(ViewId::PromptInput, "zzz".into()));
+    assert!(home.category_labels().is_empty());
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert_eq!(home.category_labels().len(), 3);
+    assert!(e.context.inoink.show_categories);
+    // A feed opens its own list.
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Feed(StreamId::new("feed/https://x.example/rss"))))));
+    assert_eq!(rows(&home), vec![4, 3, 2, 1]);
+}
+
+#[test]
+fn feeds_directory_is_empty_before_the_first_sync() {
+    use plato_core::view::inoink::state::Directory;
+    let mut e = env();
+    e.context.inoink.set_directory(Directory::Feeds);
+    let mut rq = RenderQueue::new();
+    let home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    assert!(home.category_labels().is_empty());
+    assert_eq!(chip_labels(&home), Some(vec!["Folders".to_string(), "Feeds".to_string()]), "the switch stays");
+}
+
+#[test]
+fn back_returns_to_the_same_directory_page() {
+    use plato_core::view::inoink::state::Directory;
+    let mut e = env();
+    let many: Vec<(String, String)> = (0..40).map(|i| (format!("feed/f{i:02}"), format!("Feed {i:02}"))).collect();
+    let feeds: Vec<(&str, &str, &[&str])> = many.iter().map(|(id, t)| (id.as_str(), t.as_str(), &[][..])).collect();
+    subscribe(&mut e, &feeds);
+    e.context.inoink.set_directory(Directory::Feeds);
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let (_, pages, _) = home.page_status();
+    assert!(pages > 2, "{pages}");
+    send(&mut home, &mut e, Event::Page(CycleDir::Next));
+    let first = home.category_labels()[0].clone();
+    assert_eq!(home.page_status().0, 2);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Feed(StreamId::new("feed/f20"))))));
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert_eq!(home.page_status().0, 2);
+    assert_eq!(home.category_labels()[0], first);
+}
+
+#[test]
+fn a_held_headline_goes_to_its_feed() {
+    let mut e = env();
+    let mut r = rec(7, 700_000_000, false);
+    r.origin_stream = "user/-/label/Saved".into();
+    e.context.inoink.store_mut().unwrap().upsert_article(&r, 0).unwrap();
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let cmds = menu_commands(&home, &e, 3);
+    let at = cmds.iter().position(|c| c == "Go to feed").expect("Go to feed");
+    assert_eq!(cmds[at + 1], "Details");
+    assert!(!menu_commands(&home, &e, 7).contains(&"Go to feed".to_string()), "no feed, no shortcut");
+    let item = e.context.inoink.store().unwrap().query_articles(&ArticleQuery { collection: Some(Collection::All), limit: 10, ..Default::default() }).unwrap().items.into_iter().find(|i| i.id.0 == 3).unwrap();
+    let go = home.row_menu_entries(&item, &e.context).into_iter().find_map(|k| match k {
+        EntryKind::Command(l, EntryId::InoInk(entry)) if l == "Go to feed" => Some(entry),
+        _ => None,
+    });
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(go.unwrap())));
+    assert_eq!(e.context.inoink.tab, Tab::Browse);
+    assert_eq!(e.context.inoink.collection, Collection::Feed(StreamId::new("feed/https://x.example/rss")));
+    assert!(!e.context.inoink.store().unwrap().effective(ArticleId(3), &Membership::Read).unwrap(), "going there reads nothing");
 }
 
 #[test]
@@ -1623,22 +1871,55 @@ fn archive_view_lists_archived_articles_and_read_later_drops_them() {
     assert_eq!(e.context.inoink.tab, Tab::Saved);
     assert_eq!(e.context.inoink.collection, Collection::Archived);
     assert_eq!(rows(&home), vec![1]);
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Newsfeed))));
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Saved))));
     assert_eq!(rows(&home), vec![2]);
 }
 
 #[test]
-fn tapping_the_active_tab_toggles_its_picker() {
+fn tapping_the_active_tab_toggles_only_saveds_picker() {
     let mut e = env();
     let mut rq = RenderQueue::new();
     let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
-    assert!(e.context.inoink.show_categories);
-    assert_eq!(home.category_labels()[0], "Newsfeed");
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
+    let tap = |home: &mut InoInkHome, e: &mut Env, t: Tab| send(home, e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(t))));
+    // The Newsfeed has no picker.
+    tap(&mut home, &mut e, Tab::Newsfeed);
     assert!(!e.context.inoink.show_categories);
     assert_eq!(rows(&home), vec![4, 3, 2, 1]);
+    // Browse opens on its directory and stays there.
+    tap(&mut home, &mut e, Tab::Browse);
+    assert!(e.context.inoink.show_categories);
+    tap(&mut home, &mut e, Tab::Browse);
+    assert!(e.context.inoink.show_categories);
+    // From a list, Browse goes back to the directory.
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Folder("X".into())))));
+    assert!(!e.context.inoink.show_categories);
+    tap(&mut home, &mut e, Tab::Browse);
+    assert!(e.context.inoink.show_categories);
+    // Saved toggles its picker.
+    tap(&mut home, &mut e, Tab::Saved);
+    assert!(!e.context.inoink.show_categories);
+    tap(&mut home, &mut e, Tab::Saved);
+    assert!(e.context.inoink.show_categories);
+    tap(&mut home, &mut e, Tab::Saved);
+    assert!(!e.context.inoink.show_categories);
+}
+
+#[test]
+fn the_three_tabs_answer_their_own_cells() {
+    use plato_core::view::inoink::tab_bar::TabBar;
+    let mut e = env();
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let bar = *home.children()[2].rect();
+    assert!(home.children()[2].downcast_ref::<TabBar>().is_some());
+    let w = bar.width() as i32;
+    for (i, t) in [(1, Tab::Browse), (2, Tab::Saved), (0, Tab::Newsfeed)] {
+        let x = bar.min.x + w * (2 * i + 1) / 6;
+        let mut bus = VecDeque::new();
+        plato_core::view::handle_event(&mut home, &Event::Gesture(GestureEvent::Tap(Point::new(x, bar.center().y))), &e.tx, &mut bus, &mut RenderQueue::new(), &mut e.context);
+        assert_eq!(e.context.inoink.tab, t, "cell {i}");
+    }
 }
 
 #[test]
@@ -1647,7 +1928,7 @@ fn tapping_the_other_tab_opens_its_default_view() {
     e.context.inoink.open_collection(Collection::Archived);
     let mut rq = RenderQueue::new();
     let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Newsfeed))));
     assert_eq!(e.context.inoink.collection, Collection::All);
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Saved))));
     assert_eq!(e.context.inoink.collection, Collection::Starred);
@@ -1659,32 +1940,37 @@ fn active_tab_names_the_view() {
     let mut e = env();
     let mut rq = RenderQueue::new();
     let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
-    assert_eq!(home.tab_labels(), vec!["Newsfeed (4) \u{25be}", "Read later (2)"]);
+    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Browse", "Read later (2)"]);
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Archived))));
-    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Archive \u{25be}"]);
+    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Browse", "Archive \u{25be}"]);
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Tag("A very long tag name indeed".into())))));
-    assert_eq!(home.tab_labels()[1], "A very long tag n\u{2026} \u{25be}");
+    assert_eq!(home.tab_labels()[2], "A very long tag n\u{2026} \u{25be}");
     // The picker names the section, so its first row is the only "Read later".
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Saved))));
     assert!(e.context.inoink.show_categories);
-    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Saved \u{25be}"]);
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Feeds))));
-    assert_eq!(home.tab_labels(), vec!["Feeds \u{25be}", "Read later (2)"]);
+    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Browse", "Saved \u{25be}"]);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::Tab(Tab::Browse))));
+    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "Browse", "Read later (2)"]);
+    // A source names itself, with its unread count and the way back to the directory.
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Feed(StreamId::new("feed/https://x.example/rss"))))));
+    assert_eq!(home.tab_labels(), vec!["Newsfeed (4)", "https://x.example\u{2026} (4) \u{25be}", "Read later (2)"]);
 }
 
 #[test]
-fn picker_first_row_returns_to_the_default_view() {
+fn back_from_a_source_returns_to_its_directory() {
     let mut e = env();
     let mut rq = RenderQueue::new();
     let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
     send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Folder("X".into())))));
+    assert_eq!(e.context.inoink.tab, Tab::Browse);
     send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
     assert!(e.context.inoink.show_categories);
-    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::All))));
-    assert_eq!(e.context.inoink.collection, Collection::All);
-    assert_eq!(e.context.inoink.tab, Tab::Feeds);
-    assert!(!e.context.inoink.show_categories);
+    assert_eq!(e.context.inoink.directory, plato_core::view::inoink::state::Directory::Folders);
+    send(&mut home, &mut e, Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(Collection::Feed(StreamId::new("feed/https://x.example/rss"))))));
+    assert_eq!(rows(&home), vec![4, 3, 2, 1], "a feed's list keeps the usual filters");
+    send(&mut home, &mut e, Event::Toggle(ViewId::SearchBar));
+    assert!(e.context.inoink.show_categories);
+    assert_eq!(e.context.inoink.directory, plato_core::view::inoink::state::Directory::Feeds);
 }
 
 fn menu_commands(home: &InoInkHome, e: &Env, id: u64) -> Vec<String> {
@@ -1837,6 +2123,38 @@ fn home_footer_slots_and_selection_remain_disjoint() {
 }
 
 #[test]
+fn menu_headers_are_set_apart_and_inert() {
+    use plato_core::view::menu_entry::MenuEntry;
+    let mut e = env();
+    let mut rq = RenderQueue::new();
+    let mut home = InoInkHome::new(e.context.fb.rect(), &e.tx, &mut rq, &mut e.context);
+    let near = Rectangle::new(Point::new(400, 1580), Point::new(700, 1680));
+    for id in [ViewId::FilterMenu, ViewId::GroupMenu, ViewId::SortMenu] {
+        send(&mut home, &mut e, Event::ToggleNear(id, near));
+        let menu = &home.children()[locate_by_id(&home, id).expect("menu")];
+        let entries: Vec<(Rectangle, EntryKind)> = menu.children().iter().filter_map(|c| c.downcast_ref::<MenuEntry>()).map(|m| (*m.rect(), m.kind().clone())).collect();
+        let (header, _) = entries.iter().find(|(_, k)| matches!(k, EntryKind::Header(_))).expect("a header").clone();
+        assert!(!entries.iter().any(|(_, k)| matches!(k, EntryKind::Message(..))), "{id:?}: no plain messages");
+        let mut fb = Pixmap::new(1264, 1680, 1);
+        for child in menu.children() {
+            child.render(&mut fb, *child.rect(), &mut e.context.fonts);
+        }
+        let x = header.center().x as u32;
+        assert_eq!(fb.get_pixel(x, (header.max.y - 2) as u32).gray(), 255, "{id:?}: white heading");
+        assert!(fb.get_pixel(x, header.max.y as u32).gray() < 255, "{id:?}: divider below heading");
+        for evt in [Event::Gesture(Gest::Tap(header.center())), Event::Gesture(Gest::HoldFingerShort(header.center(), 0))] {
+            let mut bus = VecDeque::new();
+            plato_core::view::handle_event(&mut home, &evt, &e.tx, &mut bus, &mut RenderQueue::new(), &mut e.context);
+            assert!(bus.is_empty(), "{id:?}: {bus:?}");
+            assert!(locate_by_id(&home, id).is_some(), "{id:?}: the menu stays");
+        }
+        while e.rx.try_recv().is_ok() {}
+        send(&mut home, &mut e, Event::ToggleNear(id, near));
+        assert!(locate_by_id(&home, id).is_none());
+    }
+}
+
+#[test]
 fn footer_has_separate_show_group_and_sort_menus() {
     let mut e = env();
     let mut rq = RenderQueue::new();
@@ -1853,6 +2171,89 @@ fn footer_has_separate_show_group_and_sort_menus() {
     assert_eq!(rows(&home), vec![1, 2, 3, 4]);
     send(&mut home, &mut e, Event::ToggleNear(ViewId::FilterMenu, near));
     assert!(locate_by_id(&home, ViewId::FilterMenu).is_some());
+}
+
+fn radios(entries: &[EntryKind]) -> Vec<(String, bool)> {
+    entries.iter().filter_map(|k| if let EntryKind::RadioButton(l, _, on) = k { Some((l.clone(), *on)) } else { None }).collect()
+}
+
+#[test]
+fn the_reader_menu_offers_rotation_high_up() {
+    use plato_core::view::menu::Menu;
+    use plato_core::view::menu_entry::MenuEntry;
+    let mut e = env();
+    let mut reader = open(&mut e, &[4, 3], false, 4);
+    let anchor = Rectangle::new(Point::new(1100, 0), Point::new(1264, 100));
+    drive(&mut reader, &mut e, Event::ToggleNear(ViewId::ArticleMenu, anchor));
+    let menu = locate_by_id(&reader, ViewId::ArticleMenu).map(|i| reader.children()[i].downcast_ref::<Menu>().unwrap()).expect("menu");
+    let kinds: Vec<&EntryKind> = menu.children().iter().filter_map(|c| c.downcast_ref::<MenuEntry>()).map(|m| m.kind()).collect();
+    let at = kinds.iter().position(|k| matches!(k, EntryKind::SubMenu(l, _) if l == "Rotation")).expect("Rotation");
+    assert_eq!(at, 2, "after Mark read and Tags");
+}
+
+#[test]
+fn rotation_menu_marks_the_fixed_orientation() {
+    use plato_core::device::{Orientation, CURRENT_DEVICE};
+    use plato_core::settings::RotationLock;
+    use plato_core::view::inoink::manage::rotation_menu;
+    let mut e = env();
+    let sub = |e: &Env, settings: bool| match rotation_menu(&e.context, settings) {
+        EntryKind::SubMenu(l, v) if l == "Rotation" => radios(&v),
+        other => panic!("{other:?}"),
+    };
+    let gyro = CURRENT_DEVICE.has_gyroscope();
+    e.context.settings.rotation_lock = Some(RotationLock::Landscape);
+    let r = sub(&e, false);
+    assert!(r.contains(&("Landscape".into(), true)) && r.contains(&("Portrait".into(), false)), "{r:?}");
+    assert!(!r.iter().any(|(l, _)| l == "Ignore"), "the reader offers no Ignore");
+    e.context.settings.rotation_lock = None;
+    let r = sub(&e, true);
+    if gyro {
+        assert!(r.contains(&("Auto".into(), true)) && r.iter().any(|(l, _)| l == "Ignore"));
+    } else {
+        // Without a gyroscope the orientation shown is the checked one.
+        let portrait = CURRENT_DEVICE.orientation(e.context.display.rotation) == Orientation::Portrait;
+        assert!(r.contains(&("Portrait".into(), portrait)) && r.contains(&("Landscape".into(), !portrait)), "{r:?}");
+    }
+    assert_eq!(settings_submenu(&e, "Rotation").len(), rotation_menu_len(&e));
+}
+
+fn rotation_menu_len(e: &Env) -> usize {
+    match plato_core::view::inoink::manage::rotation_menu(&e.context, true) {
+        EntryKind::SubMenu(_, v) => v.len(),
+        _ => 0,
+    }
+}
+
+#[test]
+fn a_lock_turns_to_its_orientation_from_any_rotation() {
+    use plato_core::device::{Orientation, CURRENT_DEVICE};
+    use plato_core::settings::RotationLock;
+    use plato_core::view::inoink::manage::{locked_rotation, sensor_may_rotate};
+    for current in 0..4 {
+        for (lock, want) in [(RotationLock::Portrait, Orientation::Portrait), (RotationLock::Landscape, Orientation::Landscape)] {
+            let n = locked_rotation(current, Some(lock));
+            assert_eq!(CURRENT_DEVICE.orientation(n), want, "{current} {lock:?}");
+            if CURRENT_DEVICE.orientation(current) == want {
+                assert_eq!(n, current, "already there: unchanged");
+            }
+            assert_eq!(sensor_may_rotate(current, Some(lock)), CURRENT_DEVICE.orientation(current) == want);
+        }
+        assert_eq!(locked_rotation(current, None), current, "Auto leaves the display alone");
+        assert_eq!(locked_rotation(current, Some(RotationLock::Current)), current);
+        assert!(sensor_may_rotate(current, None));
+        assert!(!sensor_may_rotate(current, Some(RotationLock::Current)));
+    }
+}
+
+#[test]
+fn a_fixed_lock_round_trips_through_the_settings_file() {
+    use plato_core::settings::{RotationLock, Settings};
+    let mut s = Settings::default();
+    s.rotation_lock = Some(RotationLock::Landscape);
+    let text = toml::to_string(&s).unwrap();
+    let back: Settings = toml::from_str(&text).unwrap();
+    assert_eq!(back.rotation_lock, Some(RotationLock::Landscape));
 }
 
 fn settings_submenu(e: &Env, name: &str) -> Vec<EntryKind> {

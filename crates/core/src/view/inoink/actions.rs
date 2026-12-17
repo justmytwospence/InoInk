@@ -4,7 +4,7 @@
 use crate::context::Context;
 use inoink::content::relocate;
 use inoink::model::*;
-use crate::view::inoink::state::{OpenMode, Tab, Undo};
+use crate::view::inoink::state::{Directory, OpenMode, Tab, Undo};
 use inoink::runtime::Command;
 use std::path::PathBuf;
 
@@ -64,6 +64,8 @@ pub enum InoInkEntry {
     ViewGroup(ArticleGroup),
     ViewSort(ArticleSort),
     CategorySort(CategorySort),
+    /// Browse lists folders or feeds.
+    Directory(Directory),
     SyncNow,
     Article(ArticleAction),
     UndoDone,
@@ -453,7 +455,7 @@ pub(crate) fn link_host(url: &str) -> String {
 pub fn link_menu_entries(url: &str, offer_open: bool) -> Vec<crate::view::EntryKind> {
     use crate::view::{EntryId, EntryKind};
     let entry = |i| EntryId::InoInk(i);
-    let mut entries = vec![EntryKind::Message(link_host(url), None)];
+    let mut entries = vec![EntryKind::Header(link_host(url))];
     if offer_open {
         entries.push(EntryKind::Command("Open in reading view".into(), entry(InoInkEntry::OpenLink(url.into()))));
     }

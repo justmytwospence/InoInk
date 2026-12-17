@@ -23,7 +23,7 @@ use crate::view::inoink::navigation_footer::FooterSlots;
 use crate::view::inoink::page_progress::PageProgress;
 use crate::view::inoink::row::{saved_group, ArticleRow, RowLook, RowMode};
 use crate::chrono::{DateTime, Local};
-use crate::view::inoink::state::{ReadingQueue, Tab};
+use crate::view::inoink::state::{Directory, ReadingQueue, Tab};
 use crate::view::inoink::tab_bar::{TabBar, TABS as TAB_ORDER};
 use std::collections::BTreeSet;
 use crate::view::keyboard::Keyboard;
@@ -61,6 +61,8 @@ struct Selecting {
 #[derive(Debug, Clone)]
 enum Prompt {
     Search,
+    /// Narrow Browse's feed list by name.
+    FeedFilter,
     Entry(InoInkEntry),
 }
 
@@ -75,6 +77,8 @@ pub struct InoInkHome {
     next: Option<Cursor>,
     layout: Vec<Slot>,
     search: Option<String>,
+    /// Browse's feed list shows only names containing this.
+    feed_filter: Option<String>,
     prompt: Option<Prompt>,
     focus: Option<ViewId>,
     rows: usize,
@@ -89,6 +93,8 @@ pub struct InoInkHome {
     cat_items: Vec<CategoryItem>,
     cat_pages: Vec<usize>,
     cat_page: usize,
+    /// The directory could not be read from the database.
+    cat_error: bool,
     showing_cats: bool,
     row_mode: RowMode,
     /// The page that only holds the end-of-list card.
@@ -192,7 +198,7 @@ pub fn collection_title(context: &Context, c: &Collection) -> String {
         Collection::Archived => "Archive".into(),
         Collection::Unread => "Unread".into(),
         Collection::All => "Newsfeed".into(),
-        Collection::Feed(s) => context.inoink.store().and_then(|st| st.subscription(s.as_str()).ok().flatten()).map(|s| s.title).unwrap_or_else(|| "Feed".into()),
+        Collection::Feed(s) => context.inoink.store().and_then(|st| st.subscription(s.as_str()).ok().flatten()).map(|s| s.title).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| s.as_str().strip_prefix("feed/").unwrap_or(s.as_str()).to_string()),
         Collection::Folder(n) => n.clone(),
         Collection::Tag(n) => n.clone(),
         Collection::SavedPages => "Web pages".into(),
@@ -262,6 +268,7 @@ impl InoInkHome {
             next: None,
             layout: Vec::new(),
             search: None,
+            feed_filter: None,
             prompt: None,
             focus: None,
             rows,
@@ -272,6 +279,7 @@ impl InoInkHome {
             cat_items: Vec::new(),
             cat_pages: vec![0],
             cat_page: 0,
+            cat_error: false,
             showing_cats: false,
             row_mode: RowMode::OpenMenu,
             end_only: false,
@@ -344,6 +352,18 @@ impl InoInkHome {
     fn chips_apply(&self, context: &Context) -> bool {
         // Hidden while selecting: a filter change would drop the selection.
         self.search.is_none() && self.selecting.is_none() && !self.showing_categories(context) && matches!(context.inoink.collection, Collection::Starred | Collection::Archived)
+    }
+
+    /// Browse's directory shows its Folders and Feeds chips.
+    fn directory_chips_apply(&self, context: &Context) -> bool {
+        self.showing_categories(context) && context.inoink.tab == Tab::Browse
+    }
+
+    fn directory_chips(context: &Context) -> Vec<Chip> {
+        [(Directory::Folders, "Folders"), (Directory::Feeds, "Feeds")]
+            .into_iter()
+            .map(|(d, label)| Chip { label: label.to_string(), count: None, active: context.inoink.directory == d, entry: InoInkEntry::Directory(d), group_start: false })
+            .collect()
     }
 
     /// The top bar's mark-all-read button archives Read later instead.
@@ -423,8 +443,20 @@ impl InoInkHome {
     }
 
     fn load_categories(&mut self, rq: &mut RenderQueue, context: &mut Context) {
-        self.cat_items = category_items(context, context.inoink.tab);
-        let units = 2 * self.rows;
+        let filter = self.feed_filter.clone();
+        match category_items(context, context.inoink.tab, filter.as_deref()) {
+            Ok(items) => {
+                self.cat_items = items;
+                self.cat_error = false;
+            }
+            Err(e) => {
+                eprintln!("Can't read the directory: {e}");
+                self.cat_items = Vec::new();
+                self.cat_error = true;
+            }
+        }
+        // Browse's chip row takes the last unit.
+        let units = 2 * self.rows - self.directory_chips_apply(context) as usize;
         let mut pages = vec![0usize];
         let mut used = 0;
         for (i, it) in self.cat_items.iter().enumerate() {
@@ -625,8 +657,9 @@ impl InoInkHome {
         store.unread_unsaved_ids(&q, span, inoink::store::BULK_LIMIT).unwrap_or_default()
     }
 
-    /// Marks `ids` read (undoable) and reloads the list.
-    fn mark_read_now(&mut self, ids: Vec<ArticleId>, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
+    /// Marks `ids` read (undoable) and reloads the list: from its first page when `reset_page`
+    /// (the whole unread list was marked, so the pages it had are gone), else in place.
+    fn mark_read_now(&mut self, ids: Vec<ArticleId>, reset_page: bool, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
         if ids.is_empty() {
             self.notify("Nothing to mark read", hub, rq, context);
             return;
@@ -634,7 +667,11 @@ impl InoInkHome {
         match apply_bulk_action(context, &ids, BulkAction::MarkRead) {
             Ok(_) => {
                 self.selecting = None;
-                self.load_page(hub, rq, context);
+                if reset_page {
+                    self.reset(hub, rq, context);
+                } else {
+                    self.load_page(hub, rq, context);
+                }
             }
             Err(m) => self.notify(&m, hub, rq, context),
         }
@@ -665,7 +702,7 @@ impl InoInkHome {
         // you searched for or selected.
         let title = if let Some(sel) = &self.selecting {
             format!("{} selected", sel.ids.len())
-        } else if let Some(q) = &self.search {
+        } else if let Some(q) = self.search.as_ref().or(self.feed_filter.as_ref().filter(|_| self.showing_cats)) {
             format!("Search: {q}")
         } else if narrowed && Self::has_feed_menu(context) {
             "Feeds \u{25be}".to_string()
@@ -674,7 +711,7 @@ impl InoInkHome {
         };
         let icon = if self.selecting.is_some() {
             "close"
-        } else if self.search.is_some() || narrowed {
+        } else if self.search.is_some() || narrowed || (self.showing_cats && self.feed_filter.is_some()) {
             "back"
         } else {
             "search"
@@ -689,28 +726,36 @@ impl InoInkHome {
         let label = |name: &str, n: usize| if n > 0 { format!("{name} ({n})") } else { name.to_string() };
         let tab = context.inoink.tab;
         let root_label = |t: Tab| match t {
-            Tab::Feeds => label("Newsfeed", count(Collection::All, true)),
+            Tab::Newsfeed => label("Newsfeed", count(Collection::All, true)),
+            Tab::Browse => "Browse".to_string(),
             Tab::Saved => label("Read later", count(Collection::Starred, false)),
         };
         let current = &context.inoink.collection;
-        // While the picker is open, the active tab names the section (as Inoreader's sidebar
-        // does), so the default view is named once: as the picker's first entry.
-        let active = if self.showing_categories(context) {
+        // While Saved's picker is open, its tab names the section (as Inoreader's sidebar does),
+        // so the default view is named once: as the picker's first entry.
+        let showing = self.showing_categories(context);
+        let active = if showing {
             match tab {
-                Tab::Feeds => "Feeds".to_string(),
                 Tab::Saved => "Saved".to_string(),
+                t => root_label(t),
             }
         } else if *current == tab.root() {
             root_label(tab)
         } else {
             let name = shorten(&collection_title(context, current), 18);
             match tab {
-                Tab::Feeds => label(&name, count(current.clone(), true)),
                 Tab::Saved => name,
+                _ => label(&name, count(current.clone(), true)),
             }
         };
+        // A down arrow where tapping the active tab opens a list: Saved's picker, Browse's directory.
+        let arrow = match tab {
+            Tab::Newsfeed => false,
+            Tab::Browse => !showing,
+            Tab::Saved => true,
+        };
         self.update_archive_icon(rq, context);
-        let labels = TAB_ORDER.map(|t| if t == tab { format!("{active} \u{25be}") } else { root_label(t) });
+        let labels = TAB_ORDER.map(|t| if t == tab && arrow { format!("{active} \u{25be}") } else if t == tab { active.clone() } else { root_label(t) });
         if let Some(tabs) = self.children[TABS].downcast_mut::<TabBar>() {
             tabs.update(context.inoink.tab, labels, rq);
         }
@@ -728,7 +773,12 @@ impl InoInkHome {
             (Syncing, _) => ("Syncing".into(), "Articles appear as they arrive.".into()),
             _ => {
                 if self.showing_cats {
-                    return ("No folders yet".into(), "Folders appear after the first sync.".into());
+                    return match (self.cat_error, context.inoink.directory, &self.feed_filter) {
+                        (true, ..) => ("Could not load feeds".into(), String::new()),
+                        (_, Directory::Feeds, Some(_)) => ("No matching feeds".into(), String::new()),
+                        (_, Directory::Feeds, None) => ("No feeds yet".into(), "Feeds appear after the first sync.".into()),
+                        _ => ("No folders yet".into(), "Folders appear after the first sync.".into()),
+                    };
                 }
                 match context.inoink.collection {
                     Collection::Starred | Collection::Archived => {
@@ -757,8 +807,12 @@ impl InoInkHome {
         let thickness = scale_by_dpi(THICKNESS_MEDIUM, dpi) as i32;
         let (small_thickness, big_thickness) = halves(thickness);
         let empty = self.empty_message(context);
-        let chips = !self.showing_cats && self.chips_apply(context);
-        let chip_specs = if chips { self.chip_specs(context) } else { Vec::new() };
+        let chips = if self.showing_cats { self.directory_chips_apply(context) } else { self.chips_apply(context) };
+        let chip_specs = match (chips, self.showing_cats) {
+            (false, _) => Vec::new(),
+            (true, true) => Self::directory_chips(context),
+            (true, false) => self.chip_specs(context),
+        };
         let look = RowLook { progress: true, time_format: context.settings.time_format.clone(), saved_list: self.search.is_none() && matches!(context.inoink.collection, Collection::Starred | Collection::Archived) };
         let rows = self.rows;
         let items = self.items.clone();
@@ -852,7 +906,7 @@ impl InoInkHome {
         let (total, plus) = (self.total_pages, if self.more_online { "+" } else { "" });
         let opts = Self::effective_options(context);
         // The picker has one choice (the order of folders); an article list has three.
-        let picker_sort = if self.search.is_none() && self.showing_cats && context.inoink.tab == Tab::Feeds {
+        let picker_sort = if self.search.is_none() && self.showing_cats && context.inoink.tab == Tab::Browse {
             format!("{} \u{25be}", context.inoink.category_sort().short())
         } else {
             String::new()
@@ -873,16 +927,12 @@ impl InoInkHome {
         let dpi = CURRENT_DEVICE.dpi;
         // The list, then the page indicator in a band of its own, then the footer under its rule.
         let band = *self.children[PAGES].rect();
-        self.children[PAGES] = if total > 1 {
-            // Lined up with the headlines' text.
-            Box::new(PageProgress::new(band, page - 1, total).inset(scale_by_dpi(38.0, dpi) as i32))
-        } else {
-            Box::new(Filler::new(band, WHITE))
-        };
+        // A one-page list gets one solid segment, aligned with the headlines like any other list.
+        self.children[PAGES] = Box::new(PageProgress::new(band, page - 1, total).inset(scale_by_dpi(38.0, dpi) as i32));
         rq.add(RenderData::new(self.children[PAGES].id(), band, UpdateMode::Gui));
         // Footer menus open above the page indicator, leaving it in view.
         let menu_y = band.min.y;
-        let can_go_back = self.search.is_some() || (!self.showing_cats && Self::narrowed(context));
+        let can_go_back = self.search.is_some() || (self.showing_cats && self.feed_filter.is_some()) || (!self.showing_cats && Self::narrowed(context));
         let footer = self.children[FOOTER].downcast_mut::<Footer>().unwrap();
         let rect = footer.rect;
         footer.children.clear();
@@ -1037,9 +1087,9 @@ impl InoInkHome {
     }
 
     fn reset(&mut self, hub: &Hub, rq: &mut RenderQueue, context: &mut Context) {
+        // The directory page is kept, so Back returns to where a list was chosen.
         self.page = 0;
         self.cursors = vec![None];
-        self.cat_page = 0;
         self.selecting = None;
         if self.current_visit_key(context) != self.visit_key {
             self.start_visit(context);
@@ -1197,6 +1247,9 @@ impl InoInkHome {
             entries.push(EntryKind::Command("Mark read up to here".to_string(), i(InoInkEntry::MarkRead(ListSpan::UpTo(item.id)))));
             entries.push(EntryKind::Command("Mark read from here down".to_string(), i(InoInkEntry::MarkRead(ListSpan::From(item.id)))));
         }
+        if let Some(feed) = context.inoink.store().and_then(|s| s.article_record(item.id).ok().flatten()).and_then(|r| r.feed_stream()) {
+            entries.push(EntryKind::Command("Go to feed".to_string(), i(InoInkEntry::OpenCategory(Collection::Feed(feed)))));
+        }
         entries.push(EntryKind::Command("Details".to_string(), i(InoInkEntry::OpenDetails(item.id))));
         entries.push(EntryKind::Command("Select".to_string(), i(InoInkEntry::Select(SelectPreset::One(item.id)))));
         entries
@@ -1268,10 +1321,29 @@ impl InoInkHome {
             InoInkEntry::Tab(t) => {
                 let searching = self.search.take().is_some();
                 if *t != context.inoink.tab {
+                    self.feed_filter = None;
+                    self.cat_page = 0;
                     context.inoink.set_tab(*t);
                 } else if !searching {
-                    context.inoink.toggle_picker();
+                    match t {
+                        Tab::Newsfeed => {}
+                        // From a list, back to the directory it was chosen in.
+                        Tab::Browse => context.inoink.show_category_list(),
+                        Tab::Saved => {
+                            self.cat_page = 0;
+                            context.inoink.toggle_picker();
+                        }
+                    }
                 }
+                self.reset(hub, rq, context);
+            }
+            InoInkEntry::Directory(d) => {
+                if *d != context.inoink.directory {
+                    self.feed_filter = None;
+                }
+                self.search = None;
+                self.cat_page = 0;
+                context.inoink.set_directory(*d);
                 self.reset(hub, rq, context);
             }
             InoInkEntry::OpenCategory(c) => {
@@ -1337,11 +1409,12 @@ impl InoInkHome {
             }
             InoInkEntry::ConfirmMarkRead(span) => {
                 let ids = self.mark_read_ids(*span, context);
-                self.mark_read_now(ids, hub, rq, context);
+                let reset_page = *span == ListSpan::All && self.query(context, None, 0).unread_only;
+                self.mark_read_now(ids, reset_page, hub, rq, context);
             }
             InoInkEntry::MarkSeenRead => {
                 let ids = self.seen_unmarked(context);
-                self.mark_read_now(ids, hub, rq, context);
+                self.mark_read_now(ids, false, hub, rq, context);
             }
             InoInkEntry::ToggleSelected(id) => {
                 if let Some(sel) = self.selecting.as_mut() {
@@ -1407,6 +1480,7 @@ impl InoInkHome {
             }
             InoInkEntry::CategorySort(s) => {
                 context.inoink.set_category_sort(*s);
+                self.cat_page = 0;
                 self.reset(hub, rq, context);
             }
             InoInkEntry::SyncNow => {
@@ -1592,6 +1666,12 @@ impl InoInkHome {
                 self.search = if t.is_empty() { None } else { Some(t.to_string()) };
                 self.reset(hub, rq, context);
             }
+            Prompt::FeedFilter => {
+                let t = text.trim();
+                self.feed_filter = if t.is_empty() { None } else { Some(t.to_string()) };
+                self.cat_page = 0;
+                self.load_page(hub, rq, context);
+            }
             Prompt::Entry(entry) => match manage::apply(context, &entry, Some(text)) {
                 Ok(m) => {
                     if let Some(m) = m {
@@ -1642,7 +1722,7 @@ impl View for InoInkHome {
             Event::ToggleNear(ViewId::SortMenu, rect) if self.selecting.is_some() => {
                 let sel = |label: &str, p: SelectPreset| EntryKind::Command(label.to_string(), EntryId::InoInk(InoInkEntry::Select(p)));
                 let mut entries = vec![
-                    EntryKind::Message("Select".to_string(), None),
+                    EntryKind::Header("Select".to_string()),
                     sel("Add this page", SelectPreset::Page),
                     sel("Whole list", SelectPreset::List),
                     sel("Seen, not saved", SelectPreset::SeenUnmarked),
@@ -1655,8 +1735,8 @@ impl View for InoInkHome {
             }
             Event::ToggleNear(ViewId::SortMenu, rect) if self.showing_cats => {
                 let current = context.inoink.category_sort();
-                let mut entries = vec![EntryKind::Message("Sort by".to_string(), None)];
-                for s in CategorySort::ALL {
+                let mut entries = vec![EntryKind::Header("Sort by".to_string())];
+                for &s in context.inoink.category_sorts() {
                     entries.push(EntryKind::RadioButton(s.label().to_string(), EntryId::InoInk(InoInkEntry::CategorySort(s)), s == current));
                 }
                 self.toggle_footer_menu(ViewId::SortMenu, rect, entries, rq, context);
@@ -1671,12 +1751,12 @@ impl View for InoInkHome {
                 let mut entries = Vec::new();
                 match id {
                     ViewId::FilterMenu => {
-                        entries.push(EntryKind::Message("Show".to_string(), None));
+                        entries.push(EntryKind::Header("Show".to_string()));
                         entries.push(EntryKind::RadioButton("Unread only".to_string(), EntryId::InoInk(InoInkEntry::UnreadOnly(true)), stored.unread_only));
                         entries.push(EntryKind::RadioButton("All articles".to_string(), EntryId::InoInk(InoInkEntry::UnreadOnly(false)), !stored.unread_only));
                     }
                     ViewId::GroupMenu => {
-                        entries.push(EntryKind::Message("Group by".to_string(), None));
+                        entries.push(EntryKind::Header("Group by".to_string()));
                         let groups: &[ArticleGroup] = if read_later {
                             &ArticleGroup::READ_LATER
                         } else if saved_list {
@@ -1692,7 +1772,7 @@ impl View for InoInkHome {
                         }
                     }
                     _ => {
-                        entries.push(EntryKind::Message("Sort by".to_string(), None));
+                        entries.push(EntryKind::Header("Sort by".to_string()));
                         let sorts: &[ArticleSort] = if saved_list { &ArticleSort::SAVED } else { &ArticleSort::FEEDS };
                         // A stored legacy "Saved" sort shows as Newest.
                         let current = shown.sort;
@@ -1733,9 +1813,15 @@ impl View for InoInkHome {
                 } else if self.search.is_some() {
                     self.search = None;
                     self.reset(hub, rq, context);
+                } else if self.showing_cats && self.feed_filter.is_some() {
+                    self.feed_filter = None;
+                    self.cat_page = 0;
+                    self.load_page(hub, rq, context);
                 } else if Self::narrowed(context) {
                     context.inoink.show_category_list();
                     self.reset(hub, rq, context);
+                } else if self.showing_cats && context.inoink.tab == Tab::Browse && context.inoink.directory == Directory::Feeds {
+                    self.show_prompt("Search feeds", Prompt::FeedFilter, hub, rq, context);
                 } else {
                     self.show_prompt("Search downloaded articles", Prompt::Search, hub, rq, context);
                 }

@@ -15,14 +15,16 @@ public API and does not try to match the Inoreader website feature for feature; 
 
 ## Features
 
-- Two tabs, one per Inoreader section. **Newsfeed** (unread by default) narrows to a folder, a
-  feed or a monitoring feed; **Read later** (your saved articles, the reading queue) switches to
-  the **Archive** (Inoreader's Archive: saved articles you finished and kept), Web pages,
-  Annotations or a tag. The active tab names what you are looking at; tap it to choose. Each view
-  remembers its own filter, grouping and sort. Search covers every downloaded article.
+- Three tabs. **Newsfeed** is every article (unread by default). **Browse** lists your
+  **Folders** (and monitoring feeds) or every one of your **Feeds**, each with its unread count on
+  the device, sorted by name or most unread (folders also in Inoreader's order); search narrows
+  the feeds by name, and a folder or feed opens its own list. **Read later** (your saved articles,
+  the reading queue) switches to the **Archive** (Inoreader's Archive: saved articles you finished
+  and kept), Web pages, Annotations or a tag. Each view remembers its own filter, grouping and
+  sort. Search covers every downloaded article.
 - Tap a headline to read it; tap the bookmark ribbon at its right to save it for later (star it);
   hold it for its menu (Save for later or Restore to Read later, Mark read, Archive or Remove from Archive, **Mark read up to here**, **Mark read
-  from here down**, Details, Select). The mark-read button in the top bar asks, then marks the
+  from here down**, **Go to feed**, Details, Select). The source in an article's Details opens its feed too. The mark-read button in the top bar asks, then marks the
   whole list read. At the end of an unread list a card offers **Mark N read**: one tap marks what
   you saw and did not save. Saved articles are never marked read by these, every one can be undone,
   and InoInk sends it and fetches new articles right away. Unread headlines you have not seen
@@ -46,8 +48,8 @@ public API and does not try to match the Inoreader website feature for feature; 
   Kobo-style **Aa** panel for font, size, line spacing, margins and alignment, which applies
   to every article. Dragging a slider reflows the page as you go, the font list shows each
   font in its own face, and text presets save a font, size, line spacing and alignment to
-  switch between with one tap. Besides Libertinus Serif (the default) it offers fonts tuned for e-ink,
-  Libron, NV Bitter, NV Jost and NV Literata from Nico Verbruggen's
+  switch between with one tap. It reads in Libron by default and also offers Libertinus Serif,
+  the other fonts tuned for e-ink, NV Bitter, NV Jost and NV Literata, from Nico Verbruggen's
   [eBook Fonts](https://github.com/nicoverbruggen/ebook-fonts), as bundled by
   [Kobalt](https://kobalt.nicoverbruggen.be), and any fonts you copy to the Kobo's `fonts` folder.
 - Math and diagrams: formulas from KaTeX, MathJax, MathML and plain LaTeX are typeset on the Kobo
@@ -68,6 +70,7 @@ public API and does not try to match the Inoreader website feature for feature; 
   time left and your place in the list, with ‹ › to open the previous or next article.
 - Highlights and notes: hold a word to highlight it or add a note, shaded, underlined or with a
   dotted underline, in colour on colour screens; Inoreader's own annotations are shown underlined.
+  These underlines break around descenders, as links do.
   More > Export highlights writes yours as Markdown or HTML to `.adds/inoink/exports`, and
   `inoink-cli highlights` prints them as Markdown, HTML or Readwise-style JSON.
 - Return after a jump: after following a footnote or a link inside the article, choosing a heading
@@ -201,7 +204,9 @@ and tokens.
   the middle for the bar: tap the article's title (or the arrow) to return to the list,
   **Archive** moves the article to your Inoreader Archive, **Aa** changes the font and spacing.
   Paging past the last page opens a small popup to mark it read, archive it or keep it unread.
-- Tap the active tab to choose a folder (from **Newsfeed**) or the Archive, Web pages, Annotations or a tag (from **Read later**); while the list of views is open the tab reads **Feeds** or **Saved**.
+- **Browse** lists your folders, or (with the **Feeds** chip at the bottom) every feed; tap one
+  to read it, and Back returns to the list. Tap **Read later** again to choose the Archive, Web
+  pages, Annotations or a tag; while that list is open the tab reads **Saved**.
 - To clear a list: the check-mark button in the top bar marks it all read (after asking), a
   held headline's menu offers **Mark read up to here** and **from here down**, and at the end of
   an unread list **Mark N read** clears what you skimmed in one tap. Saved articles stay unread.
@@ -220,24 +225,30 @@ More detail, including security notes and everyday use: [doc/INOINK-SETUP.md](do
 
 ## Using it
 
-- **Tabs:** Newsfeed and Read later sit under the top bar. Tapping the other tab opens it; tapping the active one opens its list of views. Tapping a headline opens
+- **Tabs:** Newsfeed, Browse and Read later sit under the top bar. Browse opens on its
+  directory, with **Folders** and **Feeds** chips at the bottom and the search button narrowing
+  the feeds by name; inside a folder or feed the tab names it ("Finance (2) ▾") and tapping it,
+  or Back, returns to the directory. Tapping the active Read later opens its list of views.
+  Tapping a headline opens
   it, tapping the ribbon at its right saves it for later, and holding shows its menu (Mark read,
-  Archive, Mark read up to here / from here down, Details, Select). Inside a folder, **Feeds ▾** in the top bar switches between the
+  Archive, Mark read up to here / from here down, Go to feed, Details, Select). Inside a folder, **Feeds ▾** in the top bar switches between the
   folder and its feeds.
 - **Footer:** three labels, each with its own short menu: what is shown ("Unread ▾"), the
-  grouping ("No grouping ▾") and the sort ("Newest ▾"); on the folder list, one label for the
-  order of folders. On the right, the page and how many
+  grouping ("No grouping ▾") and the sort ("Newest ▾"); in Browse, one label for the
+  order of folders or feeds. On the right, the page and how many
   there are ("2 / 7"; "+" when older articles can be loaded from Inoreader), and above the footer,
   between it and the headlines, the page indicator: one segment per page while they fit across the screen, otherwise a line; either way only the
   page shown is dark.
 - **Sync:** InoInk syncs on its own when it starts, wakes or gets a network connection, and sends
-  your changes a few seconds after you make them. While the Wi-Fi is off a sync waits for it, or,
-  with Settings > Sync without Wi-Fi > Turn on Wi-Fi to sync, turns it on and off again
-  afterwards. After 3 failed syncs in a row it waits for a wake or your tap. Tap the sync icon to sync now; it shows a dot
+  your changes a few seconds after you make them. Tapping sync turns the Wi-Fi on for the sync
+  when it is off, and off again afterwards. While the Wi-Fi is off a sync that comes due on its
+  own waits for it, or, with Settings > Automatic sync Wi-Fi > Turn on Wi-Fi to sync, does the
+  same. After 3 failed syncs in a row it waits for a wake or your tap. Tap the sync icon to sync now; it shows a dot
   and turns while a sync runs. the main menu shows when the last sync was ("Synced 5 min ago"), and Settings > Inoreader
   API budget today's requests.
 - **Article:** tap the middle of the page to show the action bars (Aa, Star, Archive, More above; Back at the bottom left).
-  Tap the left or right third to turn pages. More: Mark read, Tags, Send to
+  Tap the left or right third to turn pages. More: Mark read, Tags, Rotation (Portrait or
+  Landscape stays until you choose Auto, across articles and restarts), Send to
   Karakeep, Show QR code, Export highlights, Contents (articles with headings), Details, Load original page (the article
   switches to it when it arrives). Tap an image to enlarge it. After a jump, Return in the top margin goes back; hold it to stay.
 - **Light:** the bulb icon opens a panel for brightness and warmth; sliding along the left edge

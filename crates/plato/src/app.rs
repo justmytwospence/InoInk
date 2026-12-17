@@ -32,6 +32,7 @@ use plato_core::lightsensor::{LightSensor, KoboLightSensor};
 use plato_core::battery::{Battery, KoboBattery};
 use plato_core::geom::{Rectangle, DiagDir, Region};
 use plato_core::view::inoink::home::InoInkHome;
+use plato_core::view::inoink::manage;
 use plato_core::view::inoink::actions::{open_article, open_document, OpenResult};
 use plato_core::view::inoink::image_view::ImageView;
 use plato_core::view::inoink::state::InoInk;
@@ -40,7 +41,7 @@ use plato_core::view::reader::Reader;
 use plato_core::view::dialog::Dialog;
 use plato_core::view::intermission::Intermission;
 use plato_core::view::notification::show_notification;
-use plato_core::device::{CURRENT_DEVICE, Orientation, FrontlightKind};
+use plato_core::device::{CURRENT_DEVICE, FrontlightKind};
 use plato_core::startup_check;
 use plato_core::font::Fonts;
 use plato_core::rtc::Rtc;
@@ -282,7 +283,7 @@ fn set_wifi(enable: bool, context: &mut Context, tx: &Sender<Event>) {
     switch_wifi(enable, context, tx);
 }
 
-/// A sync asks for the Wi-Fi ("Turn on Wi-Fi to sync") or is done with it. InoInk turns it on
+/// A sync asks for the Wi-Fi (a tapped one, or any with "Turn on Wi-Fi to sync") or is done with it. InoInk turns it on
 /// only when it is off, and off again only when it turned it on for a sync.
 fn wifi_for_sync(enable: bool, context: &mut Context, tx: &Sender<Event>) {
     if enable && !context.settings.wifi && !context.shared {
@@ -343,6 +344,15 @@ pub fn run() -> Result<(), Error> {
 
     let (tx, rx) = mpsc::channel();
     let mut context = build_context(fb, &tx, started).context("can't build context")?;
+
+    // A fixed orientation chosen earlier applies before the first screen and touch.
+    let locked = manage::locked_rotation(context.display.rotation, context.settings.rotation_lock);
+    if locked != context.display.rotation {
+        if let Ok(dims) = context.fb.set_rotation(locked) {
+            context.display.rotation = locked;
+            context.display.dims = dims;
+        }
+    }
 
     context.plugged = context.battery.status().is_ok_and(|v| v[0].is_wired());
 
@@ -665,13 +675,8 @@ pub fn run() -> Result<(), Error> {
                             println!("Gyro rotation: {}", n);
                         }
 
-                        if let Some(rotation_lock) = context.settings.rotation_lock {
-                            let orientation = CURRENT_DEVICE.orientation(n);
-                            if rotation_lock == RotationLock::Current ||
-                               (rotation_lock == RotationLock::Portrait && orientation == Orientation::Landscape) ||
-                               (rotation_lock == RotationLock::Landscape && orientation == Orientation::Portrait) {
-                                continue;
-                            }
+                        if !manage::sensor_may_rotate(n, context.settings.rotation_lock) {
+                            continue;
                         }
 
                         tx.send(Event::Select(EntryId::Rotate(n))).ok();
@@ -984,9 +989,7 @@ pub fn run() -> Result<(), Error> {
             },
             Event::OpenDetails(id) => {
                 view.children_mut().retain(|child| !child.is::<Menu>());
-                let html = context.inoink.store().and_then(|s| s.article_record(id).ok().flatten().map(|r| plato_core::view::inoink::details::details_html(s, id, &r)));
-                if let Some(html) = html {
-                    let r = Reader::from_html(context.fb.rect(), &html, None, &tx, &mut context);
+                if let Some(r) = Reader::from_details(context.fb.rect(), id, &tx, &mut context) {
                     let mut next_view = Box::new(r) as Box<dyn View>;
                     transfer_notifications(view.as_mut(), next_view.as_mut(), &mut rq, &mut context);
                     history.push(HistoryItem {
@@ -1022,10 +1025,6 @@ pub fn run() -> Result<(), Error> {
                     if !(*on && sleeping) {
                         wifi_for_sync(*on, &mut context, &tx);
                     }
-                }
-                if let plato_core::inoink::runtime::Update::WaitingForWifi = u {
-                    let m = if context.settings.wifi { "Syncing once the Wi-Fi connects" } else { "Turn on Wi-Fi to sync" };
-                    show_notification(view.as_mut(), m.to_string(), &tx, &mut rq, &mut context);
                 }
                 if let plato_core::inoink::runtime::Update::Cached(id, _) = u {
                     if let Some((open, mode)) = context.inoink.opening {
@@ -1159,6 +1158,37 @@ pub fn run() -> Result<(), Error> {
                 });
                 view = next_view;
             },
+            Event::OpenFeed(ref feed) if history.iter().any(|item| item.view.is::<InoInkHome>()) => {
+                // Unwind to the list in one step: each view left behind saves its place and
+                // releases its article, without drawing or sending anything.
+                let (quiet, _rx) = mpsc::channel();
+                let mut leaving = view;
+                let home = loop {
+                    if let Some(page) = leaving.downcast_mut::<PageView>() {
+                        page.cancel(&context);
+                    }
+                    leaving.handle_event(&Event::Back, &quiet, &mut VecDeque::new(), &mut RenderQueue::new(), &mut context);
+                    let item = history.pop().expect("a list in history");
+                    if item.view.is::<InoInkHome>() {
+                        break item;
+                    }
+                    leaving = item.view;
+                };
+                view = home.view;
+                if home.monochrome != context.fb.monochrome() {
+                    context.fb.set_monochrome(home.monochrome);
+                }
+                if home.dithered != context.fb.dithered() {
+                    context.fb.set_dithered(home.dithered);
+                }
+                if *view.rect() != context.fb.rect() {
+                    view.resize(context.fb.rect(), &tx, &mut rq, &mut context);
+                }
+                context.inoink.queue = None;
+                let open = Event::Select(EntryId::InoInk(plato_core::view::inoink::actions::InoInkEntry::OpenCategory(plato_core::inoink::model::Collection::Feed(feed.clone()))));
+                view.handle_event(&open, &tx, &mut bus, &mut rq, &mut context);
+                view.handle_event(&Event::Reseed, &tx, &mut bus, &mut rq, &mut context);
+            },
             Event::Back if view.downcast_mut::<PageView>().is_some_and(|page| page.dismiss_qr(&mut rq)) => (),
             Event::Back => {
                 if let Some(page) = view.downcast_mut::<PageView>() {
@@ -1172,13 +1202,18 @@ pub fn run() -> Result<(), Error> {
                     if item.dithered != context.fb.dithered() {
                         context.fb.set_dithered(item.dithered);
                     }
-                    if CURRENT_DEVICE.orientation(item.rotation) != CURRENT_DEVICE.orientation(context.display.rotation) {
+                    // A fixed orientation stays; otherwise the view comes back as it was.
+                    let fixed = matches!(context.settings.rotation_lock, Some(RotationLock::Portrait | RotationLock::Landscape));
+                    if !fixed && CURRENT_DEVICE.orientation(item.rotation) != CURRENT_DEVICE.orientation(context.display.rotation) {
                         wait_for_all(&mut updating, &mut context);
                         if let Ok(dims) = context.fb.set_rotation(item.rotation) {
                             raw_sender.send(display_rotate_event(item.rotation)).ok();
                             context.display.rotation = item.rotation;
                             context.display.dims = dims;
                         }
+                    }
+                    if *view.rect() != context.fb.rect() {
+                        view.resize(context.fb.rect(), &tx, &mut rq, &mut context);
                     }
                     view.handle_event(&Event::Reseed, &tx, &mut bus, &mut rq, &mut context);
                 } else if !view.is::<InoInkHome>() {
@@ -1255,8 +1290,32 @@ pub fn run() -> Result<(), Error> {
                 }
             },
             Event::Select(EntryId::SetRotationLock(rotation_lock)) => {
-                context.settings.rotation_lock = rotation_lock;
-
+                // A fixed orientation turns the screen now; it is kept only if that worked.
+                let n = manage::locked_rotation(context.display.rotation, rotation_lock);
+                if n == context.display.rotation {
+                    context.settings.rotation_lock = rotation_lock;
+                } else if !view.might_rotate() {
+                    show_notification(view.as_mut(), "Could not rotate screen".to_string(), &tx, &mut rq, &mut context);
+                } else {
+                    wait_for_all(&mut updating, &mut context);
+                    match context.fb.set_rotation(n) {
+                        Ok(dims) => {
+                            raw_sender.send(display_rotate_event(n)).ok();
+                            context.display.rotation = n;
+                            context.settings.rotation_lock = rotation_lock;
+                            if context.display.dims != dims {
+                                context.display.dims = dims;
+                                view.resize(Rectangle::from(dims), &tx, &mut rq, &mut context);
+                            } else {
+                                rq.add(RenderData::new(view.id(), context.fb.rect(), UpdateMode::Full));
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("Can't rotate: {:#}.", e);
+                            show_notification(view.as_mut(), "Could not rotate screen".to_string(), &tx, &mut rq, &mut context);
+                        },
+                    }
+                }
             },
             Event::Select(EntryId::SetButtonScheme(button_scheme)) => {
                 context.settings.button_scheme = button_scheme;

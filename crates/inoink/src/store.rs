@@ -70,6 +70,14 @@ pub struct ArticleRecord {
     pub saved_progress: Option<SavedProgress>,
 }
 
+impl ArticleRecord {
+    /// The feed the article came from, when Inoreader named one. Never guessed from its address.
+    pub fn feed_stream(&self) -> Option<StreamId> {
+        let s = StreamId::new(self.origin_stream.trim());
+        (s.is_feed() && !s.0["feed/".len()..].trim().is_empty()).then_some(s)
+    }
+}
+
 /// One edit-tag request's worth of work.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutboxBatch {
@@ -1104,6 +1112,23 @@ impl Store {
             out.insert(f, n.max(0) as usize);
         }
         Ok(out)
+    }
+
+    /// Every subscription once, with its unread articles on the device: (stream, name, unread),
+    /// by name. A subscription without a title is named by its address.
+    pub fn feed_directory(&self) -> Result<Vec<(StreamId, String, usize)>> {
+        let sql = format!(
+            "SELECT s.id, COALESCE(NULLIF(TRIM(s.title),''), SUBSTR(s.id,6)) AS label, COALESCE(u.n,0) \
+             FROM subscriptions s LEFT JOIN \
+             (SELECT a.origin_stream AS feed, COUNT(*) AS n FROM articles a WHERE a.account=?1 AND {}=0 GROUP BY a.origin_stream) u \
+             ON u.feed=s.id WHERE s.account=?1 ORDER BY label COLLATE NOCASE, s.id",
+            flag_expr("read")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![self.account], |r| {
+            Ok((StreamId(r.get::<_, String>(0)?), r.get::<_, String>(1)?, r.get::<_, i64>(2)?.max(0) as usize))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Folder names in Inoreader's own order (the root `subscription-ordering`), the rest
@@ -2157,32 +2182,50 @@ impl Store {
         Ok(())
     }
 
+    fn subscription_row(r: &rusqlite::Row) -> rusqlite::Result<Subscription> {
+        Ok(Subscription {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            url: r.get(2)?,
+            html_url: r.get(3)?,
+            sort_id: r.get(4)?,
+            first_item_usec: r.get(5)?,
+            folders: Vec::new(),
+        })
+    }
+
+    fn subscription_folders(&self, s: &mut Subscription) -> Result<()> {
+        let mut st = self.conn.prepare("SELECT folder FROM subscription_folders WHERE account=?1 AND feed=?2 ORDER BY folder")?;
+        let rows = st.query_map(params![self.account, s.id], |r| r.get::<_, String>(0))?;
+        s.folders = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(())
+    }
+
     pub fn subscriptions(&self) -> Result<Vec<Subscription>> {
         let mut stmt = self.conn.prepare(
             "SELECT id,title,url,html_url,sort_id,first_item_usec FROM subscriptions WHERE account=?1 ORDER BY title COLLATE NOCASE, id",
         )?;
-        let rows = stmt.query_map(params![self.account], |r| {
-            Ok(Subscription {
-                id: r.get(0)?,
-                title: r.get(1)?,
-                url: r.get(2)?,
-                html_url: r.get(3)?,
-                sort_id: r.get(4)?,
-                first_item_usec: r.get(5)?,
-                folders: Vec::new(),
-            })
-        })?;
+        let rows = stmt.query_map(params![self.account], Self::subscription_row)?;
         let mut subs: Vec<Subscription> = rows.collect::<rusqlite::Result<_>>()?;
         for s in &mut subs {
-            let mut st = self.conn.prepare("SELECT folder FROM subscription_folders WHERE account=?1 AND feed=?2 ORDER BY folder")?;
-            let rows = st.query_map(params![self.account, s.id], |r| r.get::<_, String>(0))?;
-            s.folders = rows.collect::<rusqlite::Result<_>>()?;
+            self.subscription_folders(s)?;
         }
         Ok(subs)
     }
 
     pub fn subscription(&self, id: &str) -> Result<Option<Subscription>> {
-        Ok(self.subscriptions()?.into_iter().find(|s| s.id == id))
+        let mut sub = self
+            .conn
+            .query_row(
+                "SELECT id,title,url,html_url,sort_id,first_item_usec FROM subscriptions WHERE account=?1 AND id=?2",
+                params![self.account, id],
+                Self::subscription_row,
+            )
+            .optional()?;
+        if let Some(s) = sub.as_mut() {
+            self.subscription_folders(s)?;
+        }
+        Ok(sub)
     }
 
     pub fn replace_tags(&mut self, tags: &[TagInfo]) -> Result<()> {

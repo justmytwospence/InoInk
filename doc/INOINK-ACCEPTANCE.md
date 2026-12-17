@@ -82,7 +82,7 @@ drive was not used.
 
 `scripts/build-inoink.sh --run-emulator --data target/inoink-fixtures` (Libra Colour geometry,
 1264x1680) replays a scripted tour and writes screenshots to `target/inoink-emulator-shots`:
-the Newsfeed with its end-of-list card; saving by tap; a headline's menu; the Newsfeed's folder list and a folder; Read later and its Sort menu (`05b-sort-menu`); an
+the Newsfeed with its end-of-list card; saving by tap; a headline's menu; Browse's folder list (`03-categories`), its feed list (`03b-feeds`) and a folder; Read later and its Sort menu (`05b-sort-menu`); an
 article with the bar, the next article's title and the page indicator; the Aa panel with its preset cards (`08-aa-panel`), the page reflowed to the dragged size while the finger is still down (`08b-aa-dragging`) and after release (`08c-aa-released`), the Bookish preset changed (`Bookish*`, Update and Save as new enabled, `08d-aa-preset-modified`) and the font picker with each family in its face (`08e-font-picker`); the next article (swipe up); its end-of-article popup (`09b-article-end`); a QR code; the light
 panel; the main menu; the Newsfeed after saving; a Hacker News link post as the article (`14-linked-article-tabs`) and its comments with thread lines (`15-linked-comments-tabs`). Screenshot `06-article` shows an Inoreader annotation
 underlined in paragraph 2 (placed by context, the sentence repeats in every paragraph) and a
@@ -217,6 +217,7 @@ that was merged.
 | Image viewer: pinch and spread zoom, Zoom out / Fit / Zoom in, drag to pan, double-tap fit and 2x; reopening the image keeps its zoom | NOT RUN |
 | Frontlight and warmth | NOT RUN |
 | Rotation (portrait and landscape) | NOT RUN |
+| Reader More > Rotation: Landscape turns the screen at once; Back keeps the list in landscape; a restart opens in landscape; Auto gives the gyroscope back | NOT RUN |
 | Ten suspend/wake cycles; no sync starts while suspended | NOT RUN |
 | USB share and unshare; the database opens afterwards | NOT RUN |
 | Read downloaded articles and images with Wi-Fi off | NOT RUN |
@@ -241,7 +242,13 @@ that was merged.
 | Brightness and warmth match Nickel's at launch | NOT RUN |
 | Left-edge slide changes brightness without turning pages | NOT RUN |
 | Text panel: size, line spacing, margins, font and justification apply to all articles and survive a restart | NOT RUN |
-| Bundled reading fonts: Libron, NV Bitter, NV Jost and NV Literata appear in Aa > Font, set body text with italic and bold, and survive a restart; side-by-side with Libertinus Serif for the default | NOT RUN |
+| Bundled reading fonts: Libron, NV Bitter, NV Jost and NV Literata appear in Aa > Font, set body text with italic and bold, and survive a restart; side-by-side with Libertinus Serif | NOT RUN |
+| Libron is the font of new settings and of the Default preset; an existing setup keeps its saved font | NOT RUN |
+| Underlined and dotted highlights and Inoreader's annotations break around descenders (g, p, y) like links do, also after a partial redraw | NOT RUN |
+| Footer and link menus: Show, Group by, Sort by, Select and a link's host are bold on white with a divider separating them from the choices; tapping a heading leaves the menu open | NOT RUN |
+| Reader top bar: a long title is bold and runs up to the first button before its ellipsis | NOT RUN |
+| The larger bookmark ribbon on a headline saves with a tap anywhere in the right strip, including near its left edge, without opening the article | NOT RUN |
+| Mark all read from a later page of the Newsfeed: the list returns to page 1 with the saved articles and the page count right away, before the refill arrives | NOT RUN |
 | Aa panel live drag: dragging size, line spacing and margins reflows the page above the panel without lag building up; ghosting during the drag is acceptable and gone after the release refresh; the first word of the page stays on it | NOT RUN |
 | Aa panel font picker shows every family in its own face; text preset cards show Aa in each font, apply with one tap, mark changes with an asterisk, Update and Save as new (keyboard) work and survive a restart | NOT RUN |
 | Wi-Fi icon in the top bar follows the connection (no popup) | NOT RUN |
@@ -254,10 +261,12 @@ that was merged.
 | Wi-Fi state inherited at launch, both on and off | NOT RUN |
 | Wi-Fi icon shows off, connecting and online; tapping it toggles Wi-Fi | NOT RUN |
 | Light panel: on/off, brightness and warmth steppers and sliders; the edge slide still works | NOT RUN |
-| Tabs (Newsfeed, Read later): the active tab names the view with its count; tapping it opens and closes its list; the other tab opens Newsfeed or Read later | NOT RUN |
+| Tabs (Newsfeed, Browse, Read later): each cell opens its tab; the active tab names the view with its count; Browse opens its directory and returns there from a folder or feed (same page); Read later opens and closes its list | NOT RUN |
 | Archive (Read later > Archive) lists the same articles as Saved > Archive on inoreader.com, with reading progress | NOT RUN |
 | Restore to Read later (menu, ribbon) moves an archived article back, progress kept; Remove from Archive asks first | NOT RUN |
-| Read later's list shows Read later, Archive, Web pages, Annotations and your tags; the Newsfeed's shows Newsfeed, folders and monitoring feeds | NOT RUN |
+| Read later's list shows Read later, Archive, Web pages, Annotations and your tags; Browse > Folders shows folders and monitoring feeds | NOT RUN |
+| Browse > Feeds lists every subscription once (a folderless one too) with its unread count, sorts A-Z or by most unread, and search narrows it by name; Back clears the search first | NOT RUN |
+| A folderless feed opens from Browse > Feeds, from a held headline's Go to feed, and from the source link in Details (from the list and from an open article); Back returns to the directory | NOT RUN |
 | Tap opens a headline; tapping the ribbon at the right saves or unsaves it; hold opens the menu; the outlined ribbon reads clearly without ghosting | PASS 2026-11-13 (Libra Colour 4.46.23852, 0.6.0-dev.4.36eee1d) |
 | End of unread list: "Mark N read" marks only what was seen and not saved, at once, with Undo | PASS 2026-11-13 (Libra Colour 4.46.23852, 0.6.0-dev.4.36eee1d) |
 | Mark-read button in the top bar asks, then marks the whole list read except saved articles; Undo restores | PASS 2026-11-13 (Libra Colour 4.46.23852, 0.6.0-dev.4.36eee1d) |
@@ -319,7 +328,8 @@ that was merged.
 | Browser installer, Chrome on macOS: the page shows the model, firmware, installed version and NickelMenu; Install writes `.adds/inoink/INSTALL.TGZ`, `INSTALL.SUM`, `current/inoink.sh` and `.adds/nm/inoink`; after ejecting, InoInk starts from NickelMenu and `inoink.log` says "installed release"; no `FSCK0000.000` or `.crswap` files appear after the Kobo's disk check | NOT RUN |
 | Browser installer update over an installed release keeps data and sign-in, and the previous release stays for rollback | NOT RUN |
 | Browser installer removal: keep data, reset settings and delete everything each leave the Kobo as described, and the NickelMenu entry goes | NOT RUN |
-| Wait for Wi-Fi (default), Wi-Fi off: no sync and no Wi-Fi at launch or wake; the status says Offline; tapping sync says "Turn on Wi-Fi to sync"; turning the Wi-Fi on syncs once (and sends changes made offline) | NOT RUN |
+| Wait for Wi-Fi (default), Wi-Fi off: no sync and no Wi-Fi at launch or wake; the status says Offline; turning the Wi-Fi on syncs once (and sends changes made offline) | NOT RUN |
+| Wait for Wi-Fi, Wi-Fi off: tapping sync turns the Wi-Fi on (icon connecting, then online), syncs and turns it off again; with no reachable network it goes off after about a minute; Wi-Fi the user turned on stays on | NOT RUN |
 | Turn on Wi-Fi to sync, Wi-Fi off: launch, wake and a tap on sync turn the Wi-Fi on (icon connecting, then online; status "Turning on Wi-Fi"), sync, and turn it off again; `inoink.log` shows `wifi: on for a sync` / `wifi: off after the sync` | NOT RUN |
 | Turn on Wi-Fi to sync, Wi-Fi switched on with the icon (or on at launch): it stays on after syncs and comes back after a wake | NOT RUN |
 | Turn on Wi-Fi to sync: a change made offline turns the Wi-Fi on at most every 15 minutes; tapping the icon off while it connects leaves it off | NOT RUN |

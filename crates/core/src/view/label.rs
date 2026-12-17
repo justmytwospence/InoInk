@@ -17,6 +17,7 @@ pub struct Label {
     hold_event: Option<Event>,
     bold: bool,
     cap_centered: bool,
+    full_width: bool,
 }
 
 impl Label {
@@ -31,6 +32,7 @@ impl Label {
             hold_event: None,
             bold: false,
             cap_centered: false,
+            full_width: false,
         }
     }
 
@@ -43,6 +45,13 @@ impl Label {
     /// Regular text centred on the capital height, to line up with icons beside it.
     pub fn cap_centered(mut self) -> Label {
         self.cap_centered = true;
+        self
+    }
+
+    /// The text may run to a quarter em from the right edge (for a label that ends where
+    /// something else begins), instead of keeping a whole em free.
+    pub fn full_width(mut self) -> Label {
+        self.full_width = true;
         self
     }
 
@@ -91,7 +100,8 @@ impl View for Label {
         let font = font_from_style(fonts, if self.bold { &TITLE_STYLE } else { &NORMAL_STYLE }, dpi);
         let x_height = if self.bold || self.cap_centered { font.x_heights.1 as i32 } else { font.x_heights.0 as i32 };
         let padding = font.em() as i32;
-        let max_width = self.rect.width() as i32 - if self.bold { padding / 2 } else { padding };
+        let reserved = if self.full_width { padding / 4 } else if self.bold { padding / 2 } else { padding };
+        let max_width = (self.rect.width() as i32 - reserved).max(0);
 
         let plan = font.plan(&self.text, Some(max_width), None);
 

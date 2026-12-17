@@ -19,6 +19,7 @@ use plato_core::document::sys_info_as_html;
 use plato_core::view::{View, Event, ViewId, EntryId, AppCmd, EntryKind, SliderId};
 use plato_core::view::{process_render_queue, wait_for_all, handle_event, RenderQueue, RenderData};
 use plato_core::view::inoink::home::InoInkHome;
+use plato_core::view::inoink::manage;
 use plato_core::view::inoink::actions::{open_article, open_document, InoInkEntry, OpenResult};
 use plato_core::view::inoink::image_view::ImageView;
 use plato_core::view::inoink::state::InoInk;
@@ -181,6 +182,8 @@ fn main() -> Result<(), Error> {
     let fb = FBCanvas::new(canvas, width, height, opts.scale, Rc::clone(&geometry));
     let (tx, rx) = mpsc::channel();
     let mut context = build_context(Box::new(fb), &opts, &tx)?;
+    // A fixed orientation chosen earlier applies before the first screen.
+    rotate_to(manage::locked_rotation(context.display.rotation, context.settings.rotation_lock), &mut context);
     // Live mode uses the computer's own network, which is up from the start.
     context.online = opts.online;
     context.settings.wifi = opts.online || context.settings.wifi;
@@ -444,14 +447,15 @@ fn main() -> Result<(), Error> {
                 },
                 Event::OpenDetails(id) => {
                     view.children_mut().retain(|child| !child.is::<Menu>());
-                    let html = context.inoink.store().and_then(|s| s.article_record(id).ok().flatten().map(|r| plato_core::view::inoink::details::details_html(s, id, &r)));
-                    if let Some(html) = html {
-                        let r = Reader::from_html(context.fb.rect(), &html, None, &tx, &mut context);
+                    if let Some(r) = Reader::from_details(context.fb.rect(), id, &tx, &mut context) {
                         let mut next_view = Box::new(r) as Box<dyn View>;
                         transfer_notifications(view.as_mut(), next_view.as_mut(), &mut rq, &mut context);
                         history.push(view as Box<dyn View>);
                         view = next_view;
                     }
+                },
+                Event::OpenFeed(ref feed) if history.iter().any(|v| v.is::<InoInkHome>()) => {
+                    view = open_feed(view, &mut history, feed, &tx, &mut bus, &mut rq, &mut context);
                 },
                 Event::OpenImage(ref path) => {
                     let inside = path.canonicalize().ok().zip(context.inoink.cache.root().canonicalize().ok()).is_some_and(|(p, root)| p.starts_with(root));
@@ -466,7 +470,7 @@ fn main() -> Result<(), Error> {
                 },
                 Event::Sync(ref u) => {
                     context.inoink.apply(u);
-                    // "Turn on Wi-Fi to sync": switch the simulated Wi-Fi as the Kobo app does.
+                    // A sync asks for the Wi-Fi: switch the simulated Wi-Fi as the Kobo app does.
                     if let plato_core::inoink::runtime::Update::Wifi(on) = u {
                         if *on && !context.settings.wifi {
                             context.wifi_for_sync = true;
@@ -555,14 +559,7 @@ fn main() -> Result<(), Error> {
                     }
                     if let Some(v) = history.pop() {
                         view = v;
-                        if view.is::<InoInkHome>() {
-                            if context.display.rotation % 2 != 1 {
-                                if let Ok(dims) = context.fb.set_rotation(DEFAULT_ROTATION) {
-                                    context.display.rotation = DEFAULT_ROTATION;
-                                    context.display.dims = dims;
-                                }
-                            }
-                        }
+                        restore_view(view.as_mut(), &tx, &mut rq, &mut context);
                         view.handle_event(&Event::Reseed, &tx, &mut bus, &mut rq, &mut context);
                     }
                 },
@@ -641,6 +638,12 @@ fn main() -> Result<(), Error> {
                         }
                     }
                 },
+                Event::Select(EntryId::SetRotationLock(lock)) => {
+                    wait_for_all(&mut updating, &mut context);
+                    if !set_rotation_lock(lock, view.as_mut(), &tx, &mut rq, &mut context) {
+                        show_notification(view.as_mut(), "Could not rotate screen".to_string(), &tx, &mut rq, &mut context);
+                    }
+                },
                 Event::Select(EntryId::SetButtonScheme(button_scheme)) => {
                     context.settings.button_scheme = button_scheme;
                 },
@@ -694,7 +697,10 @@ fn main() -> Result<(), Error> {
                     }
                 },
                 Event::Device(DeviceEvent::RotateScreen(n)) => {
-                    tx.send(Event::Select(EntryId::Rotate(n))).ok();
+                    // The keys stand in for the gyroscope: a fixed orientation filters them.
+                    if manage::sensor_may_rotate(n, context.settings.rotation_lock) {
+                        tx.send(Event::Select(EntryId::Rotate(n))).ok();
+                    }
                 },
                 Event::Select(EntryId::Quit) => {
                     break 'outer;
@@ -778,9 +784,77 @@ enum TourStep {
 
 /// A deterministic walk through the tabs, an article, the next article, the QR code, the light
 /// panel and the menu.
+/// Turns the framebuffer to `n`. False when it could not.
+fn rotate_to(n: i8, context: &mut Context) -> bool {
+    if n == context.display.rotation {
+        return true;
+    }
+    match context.fb.set_rotation(n) {
+        Ok(dims) => {
+            context.display.rotation = n;
+            context.display.dims = dims;
+            true
+        },
+        Err(_) => false,
+    }
+}
+
+/// Reader > Rotation and Settings > Rotation: a fixed orientation turns the screen now and is
+/// kept only if that worked. False when it could not.
+fn set_rotation_lock(lock: Option<plato_core::settings::RotationLock>, view: &mut dyn View, tx: &mpsc::Sender<Event>, rq: &mut RenderQueue, context: &mut Context) -> bool {
+    let n = manage::locked_rotation(context.display.rotation, lock);
+    if n != context.display.rotation && (!view.might_rotate() || !rotate_to(n, context)) {
+        return false;
+    }
+    context.settings.rotation_lock = lock;
+    if *view.rect() != context.fb.rect() {
+        view.resize(context.fb.rect(), tx, rq, context);
+    }
+    true
+}
+
+/// A view shown again after Back: the list returns upright unless an orientation is fixed,
+/// and a view laid out for another size is laid out again.
+fn restore_view(view: &mut dyn View, tx: &mpsc::Sender<Event>, rq: &mut RenderQueue, context: &mut Context) {
+    use plato_core::settings::RotationLock;
+    let fixed = matches!(context.settings.rotation_lock, Some(RotationLock::Portrait | RotationLock::Landscape));
+    if view.is::<InoInkHome>() && !fixed && context.display.rotation % 2 != 1 {
+        rotate_to(DEFAULT_ROTATION, context);
+    }
+    if *view.rect() != context.fb.rect() {
+        view.resize(context.fb.rect(), tx, rq, context);
+    }
+}
+
+/// Details' source link: unwinds to the list, each view left behind saving its place quietly,
+/// and opens the feed there.
+fn open_feed(view: Box<dyn View>, history: &mut Vec<Box<dyn View>>, feed: &plato_core::inoink::model::StreamId, tx: &mpsc::Sender<Event>, bus: &mut VecDeque<Event>, rq: &mut RenderQueue, context: &mut Context) -> Box<dyn View> {
+    let (quiet, _rx) = mpsc::channel();
+    let mut leaving = view;
+    let mut home = loop {
+        if let Some(page) = leaving.downcast_mut::<PageView>() {
+            page.cancel(context);
+        }
+        leaving.handle_event(&Event::Back, &quiet, &mut VecDeque::new(), &mut RenderQueue::new(), context);
+        let v = history.pop().expect("a list in history");
+        if v.is::<InoInkHome>() {
+            break v;
+        }
+        leaving = v;
+    };
+    if *home.rect() != context.fb.rect() {
+        home.resize(context.fb.rect(), tx, rq, context);
+    }
+    context.inoink.queue = None;
+    let open = Event::Select(EntryId::InoInk(InoInkEntry::OpenCategory(plato_core::inoink::model::Collection::Feed(feed.clone()))));
+    home.handle_event(&open, tx, bus, rq, context);
+    home.handle_event(&Event::Reseed, tx, bus, rq, context);
+    home
+}
+
 fn scripted_tour(rect: Rectangle) -> VecDeque<TourStep> {
     use plato_core::inoink::model::{ArticleId, Collection, ProgressFilter};
-    use plato_core::view::inoink::state::Tab;
+    use plato_core::view::inoink::state::{Directory, Tab};
     let w = rect.width() as i32;
     let dpi = CURRENT_DEVICE.dpi as f32 / 300.0;
     let bar = (121.0 * dpi) as i32;
@@ -798,9 +872,14 @@ fn scripted_tour(rect: Rectangle) -> VecDeque<TourStep> {
     t.push_back(TourStep::Wait(600));
     t.push_back(TourStep::Shot("02b-row-menu"));
     t.push_back(select(InoInkEntry::CancelSelection));
-    t.push_back(select(InoInkEntry::Tab(Tab::Feeds)));
+    t.push_back(select(InoInkEntry::Tab(Tab::Browse)));
+    t.push_back(select(InoInkEntry::Directory(Directory::Folders)));
     t.push_back(TourStep::Wait(800));
     t.push_back(TourStep::Shot("03-categories"));
+    t.push_back(select(InoInkEntry::Directory(Directory::Feeds)));
+    t.push_back(TourStep::Wait(800));
+    t.push_back(TourStep::Shot("03b-feeds"));
+    t.push_back(select(InoInkEntry::Directory(Directory::Folders)));
     t.push_back(select(InoInkEntry::OpenCategory(Collection::Folder("Reading".into()))));
     t.push_back(TourStep::Wait(800));
     t.push_back(TourStep::Shot("04-folder"));
@@ -917,7 +996,7 @@ fn scripted_tour(rect: Rectangle) -> VecDeque<TourStep> {
     t.push_back(TourStep::Shot("12-main-menu"));
     t.push_back(TourStep::Tap(w - bar / 2, bar / 2));
     t.push_back(TourStep::Wait(400));
-    t.push_back(select(InoInkEntry::Tab(Tab::Feeds)));
+    t.push_back(select(InoInkEntry::Tab(Tab::Newsfeed)));
     t.push_back(TourStep::Wait(800));
     t.push_back(TourStep::Shot("13-end-of-unread"));
     t.push_back(TourStep::Send(Event::OpenArticle(ArticleId(1005))));
@@ -1039,6 +1118,67 @@ mod tests {
             }
             geometry.set(((632, 840), (1264, 1680)));
         }
+    }
+
+    /// A context over a fresh data directory, with one article from `feed/a`.
+    fn test_context(name: &str) -> Context {
+        std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).unwrap();
+        let dir = std::env::temp_dir().join(format!("inoink-emulator-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = Settings::default();
+        settings.inoink.data_dir = dir;
+        let (tx, _rx) = mpsc::channel();
+        let mut inoink = InoInk::open(&settings.inoink, tx, false).unwrap();
+        let rec = plato_core::inoink::store::ArticleRecord { id: 1, title: "One".into(), origin_stream: "feed/a".into(), origin_title: "A".into(), raw_json: "{}".into(), ..Default::default() };
+        inoink.store_mut().unwrap().upsert_article(&rec, 0).unwrap();
+        Context::new(Box::new(Pixmap::new(600, 800, 3)), None, inoink, settings, Fonts::load().unwrap(),
+                     Box::new(FakeBattery::new()), Box::new(LightLevels::default()), Box::new(0u16))
+    }
+
+    #[test]
+    fn details_source_link_unwinds_to_the_feed() {
+        use plato_core::inoink::model::{ArticleId, Collection, StreamId};
+        let mut context = test_context("open-feed");
+        let (tx, _rx) = mpsc::channel();
+        let (mut bus, mut rq) = (VecDeque::new(), RenderQueue::new());
+        let home = InoInkHome::new(context.fb.rect(), &tx, &mut rq, &mut context);
+        let details = Reader::from_details(context.fb.rect(), ArticleId(1), &tx, &mut context).unwrap();
+        // Details over Details stands in for any reader left behind.
+        let details2 = Reader::from_details(context.fb.rect(), ArticleId(1), &tx, &mut context).unwrap();
+        let mut history: Vec<Box<dyn View>> = vec![Box::new(home), Box::new(details)];
+        context.inoink.queue = Some(plato_core::view::inoink::state::ReadingQueue { ids: vec![ArticleId(1)], read_later: false, label: "Newsfeed".into() });
+        let feed = StreamId::new("feed/a");
+        let view = open_feed(Box::new(details2), &mut history, &feed, &tx, &mut bus, &mut rq, &mut context);
+        assert!(view.is::<InoInkHome>());
+        assert!(history.is_empty());
+        assert_eq!(context.inoink.collection, Collection::Feed(feed));
+        assert!(!context.inoink.show_categories);
+        assert!(context.inoink.queue.is_none(), "the old reading queue is gone");
+    }
+
+    #[test]
+    fn a_fixed_orientation_is_kept_only_when_the_screen_turns() {
+        use plato_core::device::Orientation;
+        use plato_core::settings::RotationLock;
+        let mut context = test_context("lock");
+        let (tx, _rx) = mpsc::channel();
+        let mut rq = RenderQueue::new();
+        let mut home = InoInkHome::new(context.fb.rect(), &tx, &mut rq, &mut context);
+        let (same, other) = match CURRENT_DEVICE.orientation(context.display.rotation) {
+            Orientation::Portrait => (RotationLock::Portrait, RotationLock::Landscape),
+            Orientation::Landscape => (RotationLock::Landscape, RotationLock::Portrait),
+        };
+        // The test framebuffer cannot turn: the other orientation is refused and not kept.
+        assert!(!set_rotation_lock(Some(other), &mut home, &tx, &mut rq, &mut context));
+        assert_eq!(context.settings.rotation_lock, None);
+        assert!(set_rotation_lock(Some(same), &mut home, &tx, &mut rq, &mut context));
+        assert_eq!(context.settings.rotation_lock, Some(same));
+        // Back to a list laid out for another size: laid out again, the rotation untouched.
+        let rotation = context.display.rotation;
+        let mut small = InoInkHome::new(rect![0, 0, 300, 400], &tx, &mut rq, &mut context);
+        restore_view(&mut small, &tx, &mut rq, &mut context);
+        assert_eq!(*small.rect(), context.fb.rect());
+        assert_eq!(context.display.rotation, rotation);
     }
 
     #[test]

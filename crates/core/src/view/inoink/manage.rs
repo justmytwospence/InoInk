@@ -157,7 +157,7 @@ fn settings_entries(context: &Context) -> Vec<EntryKind> {
         ),
     ];
     entries.push(EntryKind::SubMenu("Sleep screen".into(), sleep_screen_entries(context)));
-    entries.push(EntryKind::SubMenu("Sync without Wi-Fi".into(), wifi_policy_entries(context)));
+    entries.push(EntryKind::SubMenu("Automatic sync Wi-Fi".into(), wifi_policy_entries(context)));
     entries.push(EntryKind::SubMenu(
         "Offline storage".into(),
         [256u64, 512, 1024, 2048].iter().map(|b| EntryKind::RadioButton(format!("{b} MB"), EntryId::InoInk(InoInkEntry::CacheBudget(*b)), s.cache_budget_mb == *b)).collect(),
@@ -176,25 +176,68 @@ fn settings_entries(context: &Context) -> Vec<EntryKind> {
             ],
         ));
     }
-    if CURRENT_DEVICE.has_gyroscope() {
-        let lock = context.settings.rotation_lock;
-        entries.push(EntryKind::SubMenu(
-            "Rotation".into(),
-            vec![
-                EntryKind::RadioButton("Auto".into(), EntryId::SetRotationLock(None), lock.is_none()),
-                EntryKind::Separator,
-                EntryKind::RadioButton("Portrait".into(), EntryId::SetRotationLock(Some(RotationLock::Portrait)), lock == Some(RotationLock::Portrait)),
-                EntryKind::RadioButton("Landscape".into(), EntryId::SetRotationLock(Some(RotationLock::Landscape)), lock == Some(RotationLock::Landscape)),
-                EntryKind::RadioButton("Ignore".into(), EntryId::SetRotationLock(Some(RotationLock::Current)), lock == Some(RotationLock::Current)),
-            ],
-        ));
-    }
+    entries.push(rotation_menu(context, true));
     entries.push(EntryKind::CheckBox("Invert colors".into(), EntryId::ToggleInverted, context.fb.inverted()));
     entries.push(EntryKind::SubMenu("Inoreader API budget".into(), api_budget_entries(context)));
     entries
 }
 
 /// Settings > Sleep screen, with where the pictures go until there are some.
+/// The Rotation menu: a fixed Portrait or Landscape (kept across articles and restarts), and on
+/// models with a gyroscope Auto, plus Ignore in Settings. Without a gyroscope the orientation
+/// shown is checked.
+pub fn rotation_menu(context: &Context, settings: bool) -> EntryKind {
+    use crate::device::Orientation;
+    let lock = context.settings.rotation_lock;
+    let gyro = CURRENT_DEVICE.has_gyroscope();
+    let fixed = match lock {
+        Some(RotationLock::Portrait) => Some(Orientation::Portrait),
+        Some(RotationLock::Landscape) => Some(Orientation::Landscape),
+        _ if !gyro => Some(CURRENT_DEVICE.orientation(context.display.rotation)),
+        _ => None,
+    };
+    let radio = |label: &str, l: Option<RotationLock>, on: bool| EntryKind::RadioButton(label.into(), EntryId::SetRotationLock(l), on);
+    let mut entries = Vec::new();
+    if gyro {
+        entries.push(radio("Auto", None, lock.is_none()));
+        entries.push(EntryKind::Separator);
+    }
+    entries.push(radio("Portrait", Some(RotationLock::Portrait), fixed == Some(Orientation::Portrait)));
+    entries.push(radio("Landscape", Some(RotationLock::Landscape), fixed == Some(Orientation::Landscape)));
+    if gyro && settings {
+        entries.push(radio("Ignore", Some(RotationLock::Current), lock == Some(RotationLock::Current)));
+    }
+    EntryKind::SubMenu("Rotation".into(), entries)
+}
+
+/// The rotation a lock asks for from `current`: unchanged when it already has the locked
+/// orientation (either way up) or nothing is fixed.
+pub fn locked_rotation(current: i8, lock: Option<RotationLock>) -> i8 {
+    use crate::device::Orientation;
+    let want = match lock {
+        Some(RotationLock::Portrait) => Orientation::Portrait,
+        Some(RotationLock::Landscape) => Orientation::Landscape,
+        _ => return current,
+    };
+    if CURRENT_DEVICE.orientation(current) == want {
+        current
+    } else {
+        CURRENT_DEVICE.from_canonical(if want == Orientation::Portrait { 0 } else { 1 })
+    }
+}
+
+/// Whether the gyroscope may turn the screen to `n` under `lock`.
+pub fn sensor_may_rotate(n: i8, lock: Option<RotationLock>) -> bool {
+    use crate::device::Orientation;
+    let o = CURRENT_DEVICE.orientation(n);
+    match lock {
+        None => true,
+        Some(RotationLock::Current) => false,
+        Some(RotationLock::Portrait) => o == Orientation::Portrait,
+        Some(RotationLock::Landscape) => o == Orientation::Landscape,
+    }
+}
+
 pub fn sleep_screen_entries(context: &Context) -> Vec<EntryKind> {
     let current = context.settings.inoink.sleep_screen;
     let mut entries: Vec<EntryKind> = SleepScreen::ALL
