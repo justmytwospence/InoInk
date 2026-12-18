@@ -87,6 +87,28 @@ fn sign_in_inoreader_fills_name() {
 }
 
 #[test]
+fn sign_in_returns_the_grant_rotated_during_account_lookup() {
+    let mock = Mock::new();
+    mock.push(Ok(resp(200, r#"{"access_token":"a","refresh_token":"r","expires_in":3600,"scope":"read write"}"#)));
+    mock.push(Ok(resp(401, "")));
+    mock.push(Ok(resp(200, r#"{"access_token":"rotated-a","refresh_token":"rotated-r","expires_in":600,"scope":"read"}"#)));
+    mock.push(Ok(resp(200, r#"{"userId":"1001","userName":"Ann"}"#)));
+    let cfg = AppConfig::new("id", "secret", RELAY_REDIRECT_URI);
+    let credentials = sign_in_inoreader(&cfg, mock.clone(), FixedClock::new(10), "code").unwrap();
+    assert_eq!(credentials.user_id, "1001");
+    assert_eq!(credentials.user_name, "Ann");
+    assert_eq!(credentials.access_token, "rotated-a");
+    assert_eq!(credentials.refresh_token, "rotated-r");
+    assert_eq!(credentials.scope, "read");
+    assert_eq!(credentials.expires_at, 610);
+    let requests = mock.all();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(form_get(&requests[2], "refresh_token"), ["r"]);
+    assert!(requests[1].headers.iter().any(|(key, value)| key == "Authorization" && value == "Bearer a"));
+    assert!(requests[3].headers.iter().any(|(key, value)| key == "Authorization" && value == "Bearer rotated-a"));
+}
+
+#[test]
 fn sign_out_each_service() {
     let dir = tempfile::tempdir().unwrap();
     FileCredentials::new(dir.path()).save_credentials(&creds("1")).unwrap();

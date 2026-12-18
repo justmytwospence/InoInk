@@ -446,6 +446,18 @@ pub fn extract_original(
     limits: &ImageLimits,
     cancel: &AtomicBool,
 ) -> Result<Extraction> {
+    extract_original_bounded(f, page_url, feed_chars, limits, cancel, None)
+}
+
+/// Extracts an original page using the same preparation budgets as its eventual consumer.
+pub fn extract_original_bounded(
+    f: &dyn Fetcher,
+    page_url: &str,
+    feed_chars: usize,
+    limits: &ImageLimits,
+    cancel: &AtomicBool,
+    preparation_limits: Option<super::PreparationLimits>,
+) -> Result<Extraction> {
     let url = Url::parse(page_url).map_err(|_| Error::InvalidRequest("bad article URL".into()))?;
     if url.scheme() != "https" {
         return Ok(Extraction::Failed("the original page is not served over https".into()));
@@ -465,7 +477,15 @@ pub fn extract_original(
     let Some(main) = extract_main(&page) else {
         return Ok(Extraction::Failed("no article text was found on the page".into()));
     };
-    let probe = super::prepare_article(&main, Some(page_url), &super::ArticleMeta::default(), &super::AssetMap::new());
+    let meta = super::ArticleMeta::default();
+    let assets = super::AssetMap::new();
+    let probe = match preparation_limits {
+        Some(limits) => match super::prepare_article_bounded(&main, Some(page_url), &meta, &assets, limits) {
+            Some(article) => article,
+            None => return Ok(Extraction::Failed("the article exceeds preparation limits".into())),
+        },
+        None => super::prepare_article(&main, Some(page_url), &meta, &assets),
+    };
     let chars = probe.text.chars().count();
     if chars < MIN_TEXT_CHARS || chars <= feed_chars {
         return Ok(Extraction::Failed("the page has no more text than the feed already provided (it may need a login)".into()));

@@ -6,6 +6,9 @@ your Inoreader account directly, keeps articles and their images for offline rea
 your changes back when it can. There is no server, browser extension or read-later service in
 between.
 
+The experimental [CrossPoint edition](doc/INOINK-CROSSPOINT.md) uses a separate
+companion on your network to supply articles as EPUBs. Kobo does not need it.
+
 Project page with screenshots, the device list, answers to common questions and an installer that
 runs in Chrome or Edge: <https://justmytwospence.github.io/InoInk/>
 

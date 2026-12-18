@@ -1,0 +1,25 @@
+[package]
+name = "inoink-crosspoint"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR AGPL-3.0-or-later"
+
+[dependencies]
+inoink = { path = "../inoink" }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+libc = "0.2.180"
+quick-xml = "0.38.4"
+roxmltree = "0.21.2"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+subtle = "2.6.1"
+time = { version = "0.3.44", features = ["formatting"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio-stream = "0.1"
+url = "2.5.8"
+zip = { version = "7.0.0", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+tempfile = "3.23"
+tower = { version = "0.5", features = ["util"] }

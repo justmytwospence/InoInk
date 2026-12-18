@@ -522,6 +522,48 @@ fn queries_by_collection_and_search() {
 }
 
 #[test]
+fn offset_windows_match_keyset_for_filters_and_equal_sort_keys() {
+    let mut s = store();
+    for n in 1..=9 {
+        s.upsert_article(&rec(n, 10, if n <= 6 { &[STARRED] } else { &[] }), 0).unwrap();
+        s.publish_version(id(n), "r", "h", "d", 1, "Shared", "searchable text", DownloadState::Complete).unwrap();
+        if n > 6 {
+            s.apply_intent(id(n), &Membership::Archived, true).unwrap();
+        }
+    }
+    for mut q in [
+        ArticleQuery::default(),
+        ArticleQuery { search: Some("searchable".into()), ..Default::default() },
+        ArticleQuery { collection: Some(Collection::Starred), ..Default::default() },
+        ArticleQuery { collection: Some(Collection::Archived), ..Default::default() },
+    ] {
+        q.limit = 2;
+        let mut cursor = None;
+        let mut offset = 0;
+        loop {
+            q.after = cursor;
+            let keyset = s.query_articles(&q).unwrap();
+            let mut offset_query = q.clone();
+            offset_query.after = None;
+            let window = s.query_articles_at_offset(&offset_query, offset).unwrap();
+            assert_eq!(window, keyset);
+            offset += window.items.len();
+            cursor = keyset.next;
+            if cursor.is_none() {
+                assert!(s.query_articles_at_offset(&offset_query, offset).unwrap().items.is_empty());
+                break;
+            }
+        }
+    }
+    let page = s.query_articles(&ArticleQuery { limit: 1, ..Default::default() }).unwrap();
+    let q = ArticleQuery { after: page.next, ..Default::default() };
+    assert!(matches!(s.query_articles_at_offset(&q, 0), Err(Error::InvalidRequest(_))));
+    if usize::BITS > 63 {
+        assert!(matches!(s.query_articles_at_offset(&ArticleQuery::default(), usize::MAX), Err(Error::InvalidRequest(_))));
+    }
+}
+
+#[test]
 fn full_text_search_is_unicode_safe_and_injection_proof() {
     let mut s = store();
     s.upsert_article(&rec(1, 10, &[]), 0).unwrap();

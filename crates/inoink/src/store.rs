@@ -1318,6 +1318,18 @@ impl Store {
     }
 
     pub fn query_articles(&self, q: &ArticleQuery) -> Result<ArticlePage> {
+        self.query_window(q, 0)
+    }
+
+    /// Query a live offset window. Cursors and offsets cannot be combined.
+    pub fn query_articles_at_offset(&self, q: &ArticleQuery, offset: usize) -> Result<ArticlePage> {
+        if q.after.is_some() || i64::try_from(offset).is_err() {
+            return Err(Error::InvalidRequest("invalid offset or cursor".into()));
+        }
+        self.query_window(q, offset)
+    }
+
+    fn query_window(&self, q: &ArticleQuery, offset: usize) -> Result<ArticlePage> {
         let limit = if q.limit == 0 { 50 } else { q.limit };
         let mut sql = String::from("SELECT a.id, a.title, a.origin_title, a.published, a.timestamp_usec, a.download_state, ");
         sql.push_str(&flag_expr("read"));
@@ -1446,6 +1458,10 @@ impl Store {
         sql.push_str(&order.join(", "));
         sql.push_str(" LIMIT ?");
         args.push((limit as i64 + 1).into());
+        if offset > 0 {
+            sql.push_str(" OFFSET ?");
+            args.push((offset as i64).into());
+        }
         // Bare `?` placeholders are numbered after `?1`, so `args` binds in order.
         let mut stmt = self.conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(args.iter()))?;

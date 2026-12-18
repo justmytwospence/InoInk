@@ -12,6 +12,7 @@ use crate::cache::atomic_write;
 use crate::credentials::{Credentials, FileCredentials};
 use crate::error::{Error, Result};
 use crate::share::{self, KarakeepConfig};
+use crate::snapshot::{ReadOnlyTokens, ReadOnlyTransport};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -168,10 +169,29 @@ impl TokenStore for Memory {
 
 /// Trades an authorization code for tokens and learns whose account it is.
 pub fn sign_in_inoreader(cfg: &AppConfig, transport: Arc<dyn Transport>, clock: Arc<dyn Clock>, code: &str) -> Result<Credentials> {
-    let tokens = exchange_code(cfg, transport.as_ref(), clock.as_ref(), code)?;
-    let api = ApiClient::new(cfg.clone(), transport, clock, Arc::new(Memory(Mutex::new(Some(tokens.clone())))))?;
+    sign_in(cfg, transport, clock, code, false)
+}
+
+/// Trades a code for a strictly read-only grant, including any rotation during account lookup.
+pub fn sign_in_inoreader_read_only(
+    cfg: &AppConfig,
+    transport: Arc<dyn Transport>,
+    clock: Arc<dyn Clock>,
+    code: &str,
+) -> Result<Credentials> {
+    let transport = Arc::new(ReadOnlyTransport::new(transport, cfg)?);
+    sign_in(cfg, transport, clock, code, true)
+}
+
+fn sign_in(cfg: &AppConfig, transport: Arc<dyn Transport>, clock: Arc<dyn Clock>, code: &str, read_only: bool) -> Result<Credentials> {
+    let initial = exchange_code(cfg, transport.as_ref(), clock.as_ref(), code)?;
+    let memory = Arc::new(Memory(Mutex::new(Some(initial))));
+    let store: Arc<dyn TokenStore> = if read_only { Arc::new(ReadOnlyTokens::new(memory)) } else { memory };
+    let api = ApiClient::new(cfg.clone(), transport, clock, store.clone())?;
     let info = api.user_info()?;
-    let mut creds = Credentials::new(cfg, &tokens);
+    // The account lookup may refresh on a short-lived grant or 401 and rotate the refresh token.
+    let final_tokens = store.load()?.ok_or(Error::NeedsAuthorization)?;
+    let mut creds = Credentials::new(cfg, &final_tokens);
     creds.user_id = info.user_id;
     creds.user_name = info.user_name;
     Ok(creds)

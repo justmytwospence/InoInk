@@ -5,11 +5,13 @@
 //! reference a document can contain and nothing outside it can be reached.
 
 use crate::content::discussion::{self, Discussion, Site, Thread};
-use crate::content::extract::{extract_original, Extraction, MIN_TEXT_CHARS};
+use crate::content::extract::{extract_original_bounded, Extraction, MIN_TEXT_CHARS};
 use crate::content::images::{download_image, fetch_following, DownloadError, Fetcher, ImageLimits};
 use crate::content::math;
 use crate::content::stub::{looks_like_stub, should_extract, should_extract_saved, MAX_RETRIES};
-use crate::content::{asset_name, prepare_article, ArticleMeta, AssetMap, AssetState};
+use crate::content::{
+    asset_name, prepare_article, prepare_article_bounded, ArticleMeta, AssetMap, AssetState, PreparationLimits, PreparedArticle,
+};
 use crate::error::{Error, Result};
 use crate::model::*;
 use crate::store::{ArticleFullText, CandidateKind, Store};
@@ -21,6 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+static CONTENT_FILES: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug)]
 pub struct CacheConfig {
@@ -34,6 +38,7 @@ pub struct CacheConfig {
     pub pinned_folders: Vec<String>,
     /// Fetch the original page for teaser items (see `content::stub`).
     pub extract_stubs: bool,
+    pub preparation_limits: Option<PreparationLimits>,
 }
 
 impl Default for CacheConfig {
@@ -47,6 +52,7 @@ impl Default for CacheConfig {
             max_candidates_per_cycle: 50,
             pinned_folders: Vec::new(),
             extract_stubs: false,
+            preparation_limits: None,
         }
     }
 }
@@ -184,6 +190,20 @@ pub fn free_space_of(path: &Path) -> Option<u64> {
     }
 }
 
+impl crate::store::ArticleRecord {
+    /// Metadata shared by cached articles and offline exports.
+    pub fn article_meta(&self, discussion: Option<String>) -> ArticleMeta {
+        ArticleMeta {
+            title: self.title.clone(),
+            source: self.origin_title.clone(),
+            author: self.author.clone(),
+            date: format_date(self.published),
+            url: self.canonical_url.clone(),
+            discussion,
+        }
+    }
+}
+
 impl Cache {
     /// `root` is the cache directory; `account` selects the per-account subdirectory.
     pub fn new(root: &Path, account: &str, cfg: CacheConfig) -> Cache {
@@ -195,6 +215,22 @@ impl Cache {
     pub fn with_diagnostics(mut self, enabled: bool) -> Self {
         self.diagnostics = enabled;
         self
+    }
+
+    /// Serialize content selection and copying with eviction and garbage collection.
+    /// The closure must not call this method, eviction, or garbage collection recursively,
+    /// and must not perform network access while holding the gate.
+    pub fn with_content_files<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _guard = CONTENT_FILES.lock().map_err(|_| Error::Storage("content file lock poisoned".into()))?;
+        f()
+    }
+
+    fn prepare(&self, html: &str, base: Option<&str>, meta: &ArticleMeta, assets: &AssetMap) -> Result<PreparedArticle> {
+        match self.cfg.preparation_limits {
+            Some(limits) => prepare_article_bounded(html, base, meta, assets, limits)
+                .ok_or_else(|| Error::InvalidRequest("article preparation limit exceeded".into())),
+            None => Ok(prepare_article(html, base, meta, assets)),
+        }
     }
 
     pub fn config(&self) -> &CacheConfig {
@@ -377,7 +413,7 @@ impl Cache {
     /// Whether the original page should be tried for this item: `Some(feed text length)` if so.
     /// A saved article overrides what its feed's record learned, but not a feed set to Never.
     fn full_text_wanted(&self, store: &Store, rec: &crate::store::ArticleRecord, saved: bool) -> Result<Option<usize>> {
-        let feed_text = prepare_article(&rec.summary_html, None, &ArticleMeta::default(), &AssetMap::new()).text;
+        let feed_text = self.prepare(&rec.summary_html, None, &ArticleMeta::default(), &AssetMap::new())?.text;
         let ff = store.feed_full_text(&rec.origin_stream)?;
         let stub = looks_like_stub(&feed_text);
         let wanted =
@@ -397,11 +433,19 @@ impl Cache {
         feed_chars: usize,
         ctl: &Control,
     ) -> Result<Option<DownloadState>> {
-        match extract_original(fetcher, &rec.canonical_url, feed_chars, &self.cfg.limits, &ctl.cancel) {
+        let outcome =
+            extract_original_bounded(fetcher, &rec.canonical_url, feed_chars, &self.cfg.limits, &ctl.cancel, self.cfg.preparation_limits);
+        let outcome = match outcome {
+            Ok(Extraction::Extracted { ref html, .. }) if !self.extracted_fits(store, id, rec, html, &rec.canonical_url)? => {
+                Ok(Extraction::Failed("the article exceeds preparation limits".into()))
+            }
+            other => other,
+        };
+        match outcome {
             Ok(Extraction::Extracted { html, .. }) => {
-                store.record_full_text_try(&rec.origin_stream, true)?;
                 let raw_hash = format!("extract:{}", sha256_hex(html.as_bytes()));
                 let state = self.process(store, fetcher, id, rec, &html, Some(&rec.canonical_url), &raw_hash, ctl)?;
+                store.record_full_text_try(&rec.origin_stream, true)?;
                 store.set_article_full_text(id, ArticleFullText::Done)?;
                 Ok(Some(state))
             }
@@ -533,12 +577,16 @@ impl Cache {
                 .and_then(|t| t.article_url.clone())
                 .or_else(|| (!article_url0.is_empty()).then(|| article_url0.to_string()));
             if let Some(u) = linked {
-                let feed_chars = prepare_article(&rec.summary_html, None, &ArticleMeta::default(), &AssetMap::new()).text.chars().count();
-                let outcome = match extract_original(fetcher, &u, feed_chars, &self.cfg.limits, &ctl.cancel) {
-                    Ok(o) => o,
-                    Err(Error::Storage(m)) => return Err(Error::Storage(m)),
-                    Err(_) => Extraction::Failed("the network is unavailable".into()),
-                };
+                let feed_chars = self.prepare(&rec.summary_html, None, &ArticleMeta::default(), &AssetMap::new())?.text.chars().count();
+                let outcome =
+                    match extract_original_bounded(fetcher, &u, feed_chars, &self.cfg.limits, &ctl.cancel, self.cfg.preparation_limits) {
+                        Ok(Extraction::Extracted { ref html, .. }) if !self.extracted_fits(store, id, rec, html, &u)? => {
+                            Extraction::Failed("the article exceeds preparation limits".into())
+                        }
+                        Ok(o) => o,
+                        Err(Error::Storage(m)) => return Err(Error::Storage(m)),
+                        Err(_) => Extraction::Failed("the network is unavailable".into()),
+                    };
                 match outcome {
                     Extraction::Extracted { html, .. } => {
                         store.set_discussion_article(id, &html, &u)?;
@@ -575,6 +623,17 @@ impl Cache {
         self.process(store, fetcher, id, rec, &html, Some(&base), &raw_hash, ctl)
     }
 
+    fn extracted_fits(&self, store: &Store, id: ArticleId, rec: &crate::store::ArticleRecord, html: &str, base: &str) -> Result<bool> {
+        let Some(limits) = self.cfg.preparation_limits else { return Ok(true) };
+        let meta = rec.article_meta(
+            store
+                .discussion(id)?
+                .map(|row| format!("Comments on {}", Site::from_name(&row.site).map(|s| s.label()).unwrap_or("the discussion"))),
+        );
+        let map = self.asset_map(store, id)?;
+        Ok(prepare_article_bounded(html, Some(base), &meta, &map, limits).is_some())
+    }
+
     /// Prepares `html` for `rec`, publishes it, downloads missing images and republishes.
     #[allow(clippy::too_many_arguments)]
     fn process(
@@ -588,18 +647,13 @@ impl Cache {
         raw_hash: &str,
         ctl: &Control,
     ) -> Result<DownloadState> {
-        let meta = ArticleMeta {
-            title: rec.title.clone(),
-            source: rec.origin_title.clone(),
-            author: rec.author.clone(),
-            date: format_date(rec.published),
-            url: rec.canonical_url.clone(),
-            discussion: store
+        let meta = rec.article_meta(
+            store
                 .discussion(id)?
                 .map(|row| format!("Comments on {}", Site::from_name(&row.site).map(|s| s.label()).unwrap_or("the discussion"))),
-        };
+        );
         let mut map = self.asset_map(store, id)?;
-        let prepared = prepare_article(html, base, &meta, &map);
+        let prepared = self.prepare(html, base, &meta, &map)?;
         for a in &prepared.assets {
             if !map.contains_key(&a.name) {
                 store.set_asset(id, &a.name, &a.url, "pending", 0)?;
@@ -622,7 +676,7 @@ impl Cache {
         let changed = self.download_assets(store, fetcher, id, jobs, ctl)?;
         if changed {
             let map = self.asset_map(store, id)?;
-            let prepared = prepare_article(html, base, &meta, &map);
+            let prepared = self.prepare(html, base, &meta, &map)?;
             let state = self.final_state(store, id, &prepared, &map)?;
             self.publish(store, id, &prepared, raw_hash, &rec.title, state)?;
             self.collect_garbage(store, id)?;
@@ -774,6 +828,10 @@ impl Cache {
 
     /// Removes superseded versions that no reader holds a lease on.
     pub fn collect_garbage(&self, store: &mut Store, id: ArticleId) -> Result<()> {
+        self.with_content_files(|| self.collect_garbage_locked(store, id))
+    }
+
+    fn collect_garbage_locked(&self, store: &mut Store, id: ArticleId) -> Result<()> {
         if store.is_leased(id)? {
             return Ok(());
         }
@@ -854,6 +912,10 @@ impl Cache {
     /// Evicts the oldest unprotected articles until the budget is met. Starred, pinned-folder,
     /// leased and pending-action articles are never evicted.
     pub fn evict_to_budget(&self, store: &mut Store) -> Result<EvictionReport> {
+        self.with_content_files(|| self.evict_to_budget_locked(store))
+    }
+
+    fn evict_to_budget_locked(&self, store: &mut Store) -> Result<EvictionReport> {
         let mut report = EvictionReport::default();
         let entries = store.cache_usage()?;
         let mut total: u64 = entries.iter().map(|e| e.bytes.max(0) as u64).sum();

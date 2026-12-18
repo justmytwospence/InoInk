@@ -193,6 +193,26 @@ hardware.
 | pika (Touch 2.0) | 600x800 @ 167 | PASS: no light icon in the top bar. The tour's `11-light-panel` still shows the panel because the emulator opens it itself |
 | trilogy (Touch C) | 600x800 @ 167, single touch | PASS: no light icon |
 
+## Experimental CrossPoint edition
+
+Record the model, stock firmware version and companion commit before each physical check.
+These results are independent of the Kobo compatibility list; host tests do not count as hardware evidence.
+
+| Check | Result |
+|---|---|
+| Host fixture catalog and EPUB download; token checks and read-only upstream policy | PASS 2026-12-13: `cargo test --locked -p inoink-crosspoint`; local-store downloads, authorization/revocation and read-only transport regressions |
+| Chrome setup smoke with a simulated token exchange/account: terminal approval, credential form, consent URL, callback, escaped account name and private credential publication | PASS 2026-12-13: `setup::tests::manual_browser_setup`; one exchange/account lookup, read scope and mode 0600 asserted. Consent approval and the hosted relay were not exercised; this is not live-account or device evidence. |
+| CrossPoint simulator catalog and EPUB read | NOT RUN |
+| Browser setup: static card without pairing config, terminal confirmation, Inoreader consent, callback and pasted-callback fallback | NOT RUN |
+| On stock CrossPoint 2.0.0, install the SD bundle, open InoInk, browse two pages, search and download | NOT RUN |
+| Owner's EEGOREAD A4: one-time sign-in, pairing, restart and token renewal | NOT RUN |
+| Reboot offline; open plain text, an illustrated article, and a math article from Library | NOT RUN |
+| Re-download an article with the same title as another; inspect file identity and reading position | NOT RUN |
+| With companion offline, old downloads still open; after restart the catalog works again | NOT RUN |
+| Revoke the pairing; new requests fail and existing offline downloads remain | NOT RUN |
+| Verify no Inoreader read, star or archive changes after CrossPoint use | NOT RUN |
+| Standalone Kobo still syncs and reads with the companion stopped | NOT RUN |
+
 ## Device (Kobo Libra Colour, firmware 4.46.23852)
 
 They need the physical device and your Inoreader credentials. Record date, build (Main menu >

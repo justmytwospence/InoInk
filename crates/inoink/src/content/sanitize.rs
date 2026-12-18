@@ -332,8 +332,17 @@ fn text_content(node: &Handle) -> String {
     s
 }
 
+/// Independent resource limits for preparing an article.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparationLimits {
+    pub max_input_bytes: usize,
+    pub max_output_bytes: usize,
+    pub max_url_bytes: usize,
+    pub max_url_work: usize,
+    pub external_links: bool,
+}
+
 struct ReadingLimits {
-    url_work_left: usize,
     link_depth: usize,
     prose_chars: usize,
 }
@@ -366,6 +375,8 @@ struct Ctx<'a> {
     out: Output,
     text: Output,
     reading: Option<ReadingLimits>,
+    limits: Option<PreparationLimits>,
+    url_work_left: usize,
     refs: Vec<AssetRef>,
     seen_refs: HashSet<String>,
     max_refs: usize,
@@ -385,19 +396,19 @@ impl Ctx<'_> {
 
     fn resolve(&mut self, raw: &str) -> Option<Url> {
         let raw = raw.trim();
-        if let Some(reading) = &mut self.reading {
-            if raw.is_empty() || raw.len() > MAX_READING_URL_BYTES {
+        if let Some(limits) = self.limits {
+            if raw.is_empty() || raw.len() > limits.max_url_bytes {
                 return None;
             }
             // Even a tiny relative path can require copying a long base on every join.
-            let work = raw.len() + self.base.as_ref().map_or(0, |b| b.as_str().len());
-            if work > reading.url_work_left {
+            let work = raw.len().saturating_add(self.base.as_ref().map_or(0, |b| b.as_str().len()));
+            if work > self.url_work_left {
                 self.out.exceeded = true;
                 return None;
             }
-            reading.url_work_left -= work;
+            self.url_work_left -= work;
         }
-        resolve_url(self.base.as_ref(), raw).filter(|u| self.reading.is_none() || u.as_str().len() <= MAX_READING_URL_BYTES)
+        resolve_url(self.base.as_ref(), raw).filter(|u| self.limits.is_none_or(|l| u.as_str().len() <= l.max_url_bytes))
     }
 
     fn text_break(&mut self) {
@@ -690,8 +701,10 @@ impl Ctx<'_> {
                             let h = h.trim();
                             if let Some(frag) = h.strip_prefix('#') {
                                 safe_id(frag).map(|f| format!("#{f}"))
-                            } else {
+                            } else if self.limits.is_none_or(|l| l.external_links) {
                                 self.resolve(h).map(|u| u.into())
+                            } else {
+                                None
                             }
                         });
                         if let Some(h) = &safe {
@@ -845,6 +858,8 @@ pub fn sanitize_fragment(raw: &str, base_url: Option<&str>) -> (String, String) 
         out: Output::new(usize::MAX),
         text: Output::new(usize::MAX),
         reading: None,
+        limits: None,
+        url_work_left: 0,
         refs: Vec::new(),
         seen_refs: HashSet::new(),
         max_refs: 0,
@@ -887,7 +902,18 @@ fn wrap_document(title: &str, meta: &str, body: &str, lang: Option<&str>, limit:
 /// Sanitizes `raw` and wraps it in a complete XHTML document. `assets` says which images are
 /// already downloaded; the rest become retryable placeholders.
 pub fn prepare_article(raw: &str, base_url: Option<&str>, meta: &ArticleMeta, assets: &AssetMap) -> PreparedArticle {
-    prepare(raw, base_url, meta, assets, true, usize::MAX).expect("unlimited article output").0
+    prepare(raw, base_url, meta, assets, true, usize::MAX, None).expect("unlimited article output").0
+}
+
+/// Prepare an article without truncating it or exceeding the specified budgets.
+pub fn prepare_article_bounded(
+    raw: &str,
+    base_url: Option<&str>,
+    meta: &ArticleMeta,
+    assets: &AssetMap,
+    limits: PreparationLimits,
+) -> Option<PreparedArticle> {
+    prepare(raw, base_url, meta, assets, true, usize::MAX, Some(limits)).map(|(article, _)| article)
 }
 
 /// Prepare an ephemeral linked page without article-specific image retry links, collecting at
@@ -903,7 +929,21 @@ pub(crate) fn prepare_reading_page_with_limit(
     assets: &AssetMap,
     max_refs: usize,
 ) -> Option<(PreparedArticle, usize)> {
-    prepare(raw, Some(base_url), meta, assets, false, max_refs)
+    prepare(
+        raw,
+        Some(base_url),
+        meta,
+        assets,
+        false,
+        max_refs,
+        Some(PreparationLimits {
+            max_input_bytes: MAX_READING_HTML,
+            max_output_bytes: MAX_READING_HTML,
+            max_url_bytes: MAX_READING_URL_BYTES,
+            max_url_work: MAX_READING_URL_WORK,
+            external_links: true,
+        }),
+    )
 }
 
 fn prepare(
@@ -913,14 +953,18 @@ fn prepare(
     assets: &AssetMap,
     retry_images: bool,
     max_refs: usize,
+    limits: Option<PreparationLimits>,
 ) -> Option<(PreparedArticle, usize)> {
     let reading = !retry_images;
-    let limit = if reading { MAX_READING_HTML } else { usize::MAX };
-    if reading && (raw.len() > limit || base_url.is_some_and(|b| b.len() > MAX_READING_URL_BYTES)) {
+    let limit = limits.map_or(usize::MAX, |l| l.max_output_bytes);
+    if limits.is_some_and(|l| raw.len() > l.max_input_bytes || base_url.is_some_and(|b| b.len() > l.max_url_bytes)) {
         return None;
     }
     let base = base_url.and_then(|b| Url::parse(b).ok());
-    if reading && base.as_ref().is_some_and(|b| b.as_str().len() > MAX_READING_URL_BYTES) {
+    if limits.is_some_and(|l| base.as_ref().is_some_and(|b| b.as_str().len() > l.max_url_bytes)) {
+        return None;
+    }
+    if limits.is_some() && raw.len() > MAX_HTML {
         return None;
     }
     let raw = if raw.len() > MAX_HTML { &raw[..raw.floor_char_boundary(MAX_HTML)] } else { raw };
@@ -929,7 +973,9 @@ fn prepare(
         assets,
         out: Output::new(limit),
         text: Output::new(limit),
-        reading: reading.then_some(ReadingLimits { url_work_left: MAX_READING_URL_WORK, link_depth: 0, prose_chars: 0 }),
+        reading: reading.then_some(ReadingLimits { link_depth: 0, prose_chars: 0 }),
+        limits,
+        url_work_left: limits.map_or(0, |l| l.max_url_work),
         refs: Vec::new(),
         seen_refs: HashSet::new(),
         max_refs,
@@ -940,7 +986,7 @@ fn prepare(
         retry_images,
     };
     {
-        let dom = if reading { super::reading_html::parse(raw, true).ok()? } else { parse(raw) };
+        let dom = if limits.is_some() { super::reading_html::parse(raw, true).ok()? } else { parse(raw) };
         // The fragment parser wraps content in an <html> element under the document.
         let root = dom.document.children.borrow().first().cloned().unwrap_or_else(|| dom.document.clone());
         cx.children(&root, 0);
@@ -949,6 +995,14 @@ fn prepare(
         return None;
     }
 
+    if limits.is_some_and(|l| {
+        [meta.title.as_str(), meta.source.as_str(), meta.author.as_str(), meta.date.as_str()]
+            .iter()
+            .fold(0usize, |n, s| n.saturating_add(s.len()))
+            > l.max_output_bytes
+    }) {
+        return None;
+    }
     let mut parts: Vec<&str> = Vec::new();
     for p in [meta.source.as_str(), meta.author.as_str(), meta.date.as_str()] {
         if !p.trim().is_empty() {
